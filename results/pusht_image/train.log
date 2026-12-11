@@ -1,0 +1,18 @@
+18:11:12 开始 img_nca_seed0（cuda:0）
+18:11:42 开始 img_nca_seed1（cuda:1）
+18:12:12 开始 img_dp_small_seed0（cuda:0）
+18:12:42 开始 img_fm_small_seed0（cuda:1）
+18:49:55 完成 img_dp_small_seed0（cuda:0），37.7 分钟
+18:49:55 开始 img_dp_small_seed1（cuda:0）
+18:50:30 完成 img_fm_small_seed0（cuda:1），37.8 分钟
+18:50:30 开始 img_fm_small_seed1（cuda:1）
+19:27:37 完成 img_dp_small_seed1（cuda:0），37.7 分钟
+19:27:37 开始 img_dp_small_seed2（cuda:0）
+19:28:19 完成 img_fm_small_seed1（cuda:1），37.8 分钟
+19:28:19 开始 img_fm_small_seed2（cuda:1）
+19:38:40 完成 img_nca_seed0（cuda:0），87.5 分钟
+19:38:40 开始 img_nca_seed2（cuda:0）
+19:39:46 完成 img_nca_seed1（cuda:1），88.1 分钟
+19:52:26 完成 img_fm_small_seed2（cuda:1），24.1 分钟
+20:05:11 完成 img_dp_small_seed2（cuda:0），37.6 分钟
+20:36:42 完成 img_nca_seed2（cuda:0），58.0 分钟

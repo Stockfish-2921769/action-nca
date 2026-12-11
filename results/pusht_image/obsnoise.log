@@ -1,0 +1,46 @@
+se_global σ 2 seed 0  score 0.941  success 0.612  catastrophic 0.050  middle 0.014  158s
+se_global σ 4 seed 0  score 0.918  success 0.396  catastrophic 0.062  middle 0.066  158s
+se_global σ 8 seed 0  score 0.865  success 0.154  catastrophic 0.070  middle 0.274  161s
+se_global σ 2 seed 1  score 0.913  success 0.552  catastrophic 0.086  middle 0.016  161s
+se_global σ 4 seed 1  score 0.930  success 0.400  catastrophic 0.052  middle 0.042  161s
+se_global σ 8 seed 1  score 0.854  success 0.138  catastrophic 0.084  middle 0.302  174s
+se_global σ 2 seed 2  score 0.921  success 0.590  catastrophic 0.080  middle 0.026  174s
+se_global σ 4 seed 2  score 0.908  success 0.380  catastrophic 0.076  middle 0.060  174s
+se_global σ 8 seed 2  score 0.864  success 0.148  catastrophic 0.064  middle 0.292  174s
+dp_small σ 2 seed 0  score 0.955  success 0.528  catastrophic 0.036  middle 0.032  174s
+dp_small σ 4 seed 0  score 0.938  success 0.356  catastrophic 0.032  middle 0.078  174s
+dp_small σ 8 seed 0  score 0.872  success 0.118  catastrophic 0.048  middle 0.326  174s
+dp_small σ 2 seed 1  score 0.937  success 0.500  catastrophic 0.050  middle 0.026  174s
+dp_small σ 4 seed 1  score 0.923  success 0.328  catastrophic 0.058  middle 0.056  174s
+dp_small σ 8 seed 1  score 0.848  success 0.134  catastrophic 0.084  middle 0.312  174s
+dp_small σ 2 seed 2  score 0.922  success 0.490  catastrophic 0.066  middle 0.038  174s
+dp_small σ 4 seed 2  score 0.914  success 0.302  catastrophic 0.062  middle 0.070  174s
+dp_small σ 8 seed 2  score 0.854  success 0.108  catastrophic 0.084  middle 0.294  174s
+fm_small σ 2 seed 0  score 0.917  success 0.544  catastrophic 0.074  middle 0.030  174s
+fm_small σ 4 seed 0  score 0.919  success 0.386  catastrophic 0.060  middle 0.074  174s
+fm_small σ 8 seed 0  score 0.865  success 0.100  catastrophic 0.062  middle 0.320  174s
+fm_small σ 2 seed 1  score 0.910  success 0.546  catastrophic 0.080  middle 0.034  174s
+fm_small σ 4 seed 1  score 0.898  success 0.336  catastrophic 0.082  middle 0.064  174s
+fm_small σ 8 seed 1  score 0.844  success 0.146  catastrophic 0.098  middle 0.266  174s
+fm_small σ 2 seed 2  score 0.921  success 0.524  catastrophic 0.072  middle 0.012  174s
+fm_small σ 4 seed 2  score 0.899  success 0.366  catastrophic 0.082  middle 0.056  174s
+fm_small σ 8 seed 2  score 0.836  success 0.112  catastrophic 0.088  middle 0.324  174s
+# 位姿误差敏感度：状态版规划器看到的 T 块位姿加误差
+
+每个种子 500 个测试回合（同状态版 final）。块的位置加 N(0, σ²) 像素、角度加 N(0, σ²) 度，当前帧和上一帧同一个误差，每次规划重新抽；推杆位置不加。σ = 0 是状态版 final。中间 = 最好覆盖率 0.5–0.9。均值 ± 种子间标准差。
+
+| 规划器 | σ | 得分 | 成功率 | 差一点 | 中间 | 彻底失败 |
+|---|---|---|---|---|---|---|
+| se_global | 0 | 0.914 ± 0.016 | 62.7% ± 1.5% | 27.1% ± 2.7% | 1.5% ± 0.5% | 8.7% ± 2.0% |
+| se_global | 2 | 0.925 ± 0.012 | 58.5% ± 2.5% | 32.5% ± 1.7% | 1.9% ± 0.5% | 7.2% ± 1.6% |
+| se_global | 4 | 0.919 ± 0.009 | 39.2% ± 0.9% | 48.9% ± 1.3% | 5.6% ± 1.0% | 6.3% ± 1.0% |
+| se_global | 8 | 0.861 ± 0.005 | 14.7% ± 0.7% | 49.1% ± 1.1% | 28.9% ± 1.2% | 7.3% ± 0.8% |
+| dp_small | 0 | 0.946 ± 0.010 | 55.6% ± 3.0% | 38.1% ± 3.1% | 1.7% ± 0.4% | 4.6% ± 1.0% |
+| dp_small | 2 | 0.938 ± 0.013 | 50.6% ± 1.6% | 41.1% ± 0.9% | 3.2% ± 0.5% | 5.1% ± 1.2% |
+| dp_small | 4 | 0.925 ± 0.010 | 32.9% ± 2.2% | 55.3% ± 1.4% | 6.8% ± 0.9% | 5.1% ± 1.3% |
+| dp_small | 8 | 0.858 ± 0.010 | 12.0% ± 1.1% | 49.7% ± 1.9% | 31.1% ± 1.3% | 7.2% ± 1.7% |
+| fm_small | 0 | 0.921 ± 0.003 | 58.5% ± 1.1% | 32.6% ± 0.3% | 1.3% ± 0.9% | 7.6% ± 0.2% |
+| fm_small | 2 | 0.916 ± 0.005 | 53.8% ± 1.0% | 36.1% ± 2.2% | 2.5% ± 1.0% | 7.5% ± 0.3% |
+| fm_small | 4 | 0.905 ± 0.009 | 36.3% ± 2.1% | 49.8% ± 1.6% | 6.5% ± 0.7% | 7.5% ± 1.0% |
+| fm_small | 8 | 0.848 ± 0.012 | 11.9% ± 1.9% | 49.5% ± 1.7% | 30.3% ± 2.6% | 8.3% ± 1.5% |
+

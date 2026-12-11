@@ -1,0 +1,22 @@
+[img nca] it      1  cold 2.0373  warm 0.0000  prec 1.9035  chain 0.0  1s
+[img nca] it   1000  cold 0.3295  warm 0.4916  prec 0.5757  chain 0.9  192s
+[img nca] it   2000  cold 0.2262  warm 0.3856  prec 0.3631  chain 0.9  461s
+[img nca] it   3000  cold 0.1426  warm 0.2911  prec 0.2246  chain 0.9  729s
+[img nca] it   4000  cold 0.1178  warm 0.2122  prec 0.1478  chain 0.9  998s
+[img nca] it   5000  cold 0.1013  warm 0.1286  prec 0.1382  chain 0.9  1266s
+[img nca] it   6000  cold 0.0708  warm 0.1492  prec 0.0934  chain 0.9  1535s
+[img nca] it   7000  cold 0.0666  warm 0.1046  prec 0.0784  chain 0.9  1803s
+[img nca] it   8000  cold 0.0631  warm 0.1094  prec 0.0702  chain 0.9  2072s
+[img nca] it   9000  cold 0.0467  warm 0.0853  prec 0.0490  chain 0.9  2334s
+[img nca] it  10000  cold 0.0400  warm 0.0974  prec 0.0421  chain 0.9  2602s
+[img nca] it  11000  cold 0.0319  warm 0.0648  prec 0.0372  chain 0.9  2871s
+[img nca] it  12000  cold 0.0293  warm 0.0504  prec 0.0322  chain 0.9  3139s
+[img nca] it  13000  cold 0.0289  warm 0.0476  prec 0.0295  chain 0.9  3409s
+[img nca] it  14000  cold 0.0269  warm 0.0407  prec 0.0251  chain 0.9  3677s
+[img nca] it  15000  cold 0.0253  warm 0.0414  prec 0.0257  chain 0.9  3946s
+[img nca] it  16000  cold 0.0241  warm 0.0514  prec 0.0239  chain 0.9  4215s
+[img nca] it  17000  cold 0.0235  warm 0.0384  prec 0.0229  chain 0.9  4484s
+[img nca] it  18000  cold 0.0188  warm 0.0469  prec 0.0186  chain 0.9  4745s
+[img nca] it  19000  cold 0.0178  warm 0.0316  prec 0.0185  chain 0.9  5014s
+[img nca] it  20000  cold 0.0241  warm 0.0322  prec 0.0203  chain 0.9  5282s
+trained in 88.0 min, head 144256 + encoder 11197088 params, fit {'cold': 0.024137698113918304, 'warm': 0.03221563994884491, 'prec': 0.020333215594291687}
