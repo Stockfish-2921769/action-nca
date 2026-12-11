@@ -1,0 +1,3117 @@
+#!/usr/bin/env python3
+"""
+第 21 节（IR-SIM 闭环，irsim_nav.py）的预测核对和图。只读结果文件，不需要模型和 IR-SIM：
+runs/irsim/<tag>/results.json（没有时读 results/irsim/<tag>/results.json）；第 14 节的瞬移结果读 results/novel_obstacle/；
+路径图读 irsim_nav.py --stage paths 存的 runs/irsim/<tag>/paths/<场景>_seed0.npz（同样先找 runs/ 再找 results/；
+random2、left 用 s1_main，第 21.8 节的 random4 用 s1_main_m05）。
+
+用法
+  python viz_irsim.py             # 逐条核对 NOTES.md 第 21 节的预测（含第 21.8 节的 random4、第 21.9 节 DP 不重算 ε 的对照、
+                                  # 第 21.10 节 random4 上的 η 扫描、第 21.11 节其余三个场景的 η 扫描，
+                                  # 第 21.12–21.14 节修正能留多久和 DP 热启动少加噪，第 21.15 节 post 加大 margin 的对照），
+                                  # 写 results/irsim/checks.md，
+                                  # 画 results/irsim/irsim.png（3 × 3：拐折、翻转、两种 margin 的成功率、random2 和 random4
+                                  # 上 NCA 高出的成功率、LiDAR 噪声的代价、移动障碍）、paths.png（闭环路径）、
+                                  # keep.png（第 21.9 节：DP 的 interleave 推完 x0 预测后重算 ε 和保留 ε）、
+                                  # eta.png（第 21.10 节：成功率随 η 的变化，NCA 和 DP 各自最好的配置逐种子比较）和
+                                  # eta_scenes.png（第 21.11 节：四个场景的 η 曲线和各自最好的配置）和
+                                  # retain.png（第 21.12 节：修正留下的比例、DP 热启动的加噪步数 t）和
+                                  # margin.png（第 21.15 节：post 和 interleave 的成功率随代价的 margin 的变化）
+"""
+import json
+import math
+import os
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "results", "irsim")
+SCENES = ["left", "random2", "big"]          # 第 21.1–21.7 节的预测都是对这三个场景说的
+FIG_SCENES = ["left", "big", "random2", "random4"]   # 图里的场景：一个圆的在前，多个圆的在后
+GUIDES = [("interleave", 0.3), ("post", 0.1)]
+NAME = {"nca_warm": "NCA 再生", "dp_warm": "DP 热启动 3 步", "dp_warm10": "DP 热启动 10 步"}
+
+
+def load(tag):
+    for d in ("runs", "results"):
+        p = os.path.join(HERE, d, "irsim", tag, "results.json")
+        if os.path.exists(p):
+            return json.load(open(p, encoding="utf-8"))
+    return []
+
+
+def old_teleport():
+    """第 14 节的瞬移结果（novel_obstacle.py），键改成和 irsim_nav.py 一样。"""
+    rows = []
+    for fn in ("results.json", "big_results.json"):
+        for r in json.load(open(os.path.join(HERE, "results", "novel_obstacle", fn), encoding="utf-8")):
+            if r["setting"] == "warm":
+                rows.append(dict(r, method=r["method"] + "_warm", cmd_kink_x100=r["max_kink_x100"]))
+    return rows
+
+
+def sel(rows, **kw):
+    """按条件挑结果，按种子排序。浮点数（η）按近似相等比较。"""
+    def ok(r):
+        return all((r.get(k) is not None and abs(r[k] - v) < 1e-9) if isinstance(v, float) else r.get(k) == v
+                   for k, v in kw.items())
+    return sorted([r for r in rows if ok(r)], key=lambda r: r["seed"])
+
+
+def by_seed(rows, key, **kw):
+    """{种子: 指标}。早跑的结果里没有的指标（pass_flips、margin）算 nan。"""
+    return {r["seed"]: r.get(key, float("nan")) for r in sel(rows, **kw)}
+
+
+def mean(d):
+    v = [x for x in d.values() if x is not None and np.isfinite(x)]
+    return float(np.mean(v)) if v else float("nan")
+
+
+def wins(a, b):
+    """a < b 的种子数 / 共同的种子数。"""
+    s = sorted(set(a) & set(b))
+    return sum(a[k] < b[k] for k in s), len(s)
+
+
+def verdict(ok):
+    return "对" if ok else "错"
+
+
+class Report:
+    def __init__(self):
+        self.L = []
+
+    def head(self, text):
+        self.L += ["", f"## {text}"]
+        self.table = False
+
+    def row(self, item, pred, res, ok):
+        if not self.table:                 # 有了第一行才写表头
+            self.L += ["", "| 条目 | 预测 | 结果 | 判定 |", "|---|---|---|---|"]
+            self.table = True
+        self.L.append(f"| {item} | {pred} | {res} | {ok if isinstance(ok, str) else verdict(ok)} |")
+
+    def note(self, text):
+        self.L += ["", text]
+
+
+# ----------------------------------------------------------------------------- 核对
+
+def check_sanity(R):
+    S, T = load("sanity"), load("s1_teleport")
+    R.head("预测 1：核对（加速度不限，每个航点 0.2 秒，半径 0.01 m）")
+    if not S or not T:
+        R.note("还没有结果。")
+        return
+    for m in ("nca_warm", "dp_warm"):
+        for g, eta in (("none", 0.0), ("interleave", 0.3)):
+            a, b = by_seed(S, "success", method=m, scene="random2", guide=g, eta=eta), \
+                by_seed(T, "success", method=m, scene="random2", guide=g, eta=eta)
+            ka, kb = by_seed(S, "cmd_kink_x100", method=m, scene="random2", guide=g, eta=eta), \
+                by_seed(T, "cmd_kink_x100", method=m, scene="random2", guide=g, eta=eta)
+            ds, dk = 100 * (mean(a) - mean(b)), mean(ka) - mean(kb)
+            R.row(f"random2，{NAME[m]}，{g}", "成功率差 ≤ 1 点，拐折差 ≤ 0.3",
+                  f"成功率 {100 * mean(a):.1f}% 对 {100 * mean(b):.1f}%（{ds:+.1f}），拐折 {mean(ka):.2f} 对 {mean(kb):.2f}（{dk:+.2f}）",
+                  abs(ds) <= 1 and abs(dk) <= 0.3)
+    ref, n, ds, dk = old_teleport(), 0, 0.0, 0.0
+    for r in T:
+        if r["method"] == "dp_warm10":
+            continue
+        x = sel(ref, method=r["method"], scene=r["scene"], guide=r["guide"], eta=float(r["eta"]), seed=r["seed"])
+        if len(x) == 1:
+            n += 1
+            ds, dk = max(ds, abs(x[0]["success"] - r["success"])), max(dk, abs(x[0]["cmd_kink_x100"] - r["cmd_kink_x100"]))
+    R.row("`--sim teleport` 对第 14 节", "逐项相同", f"{n} 组（方法 × 场景 × 引导 × 种子）配对，成功率最大差 {ds:.4f}，拐折最大差 {dk:.5f}",
+          n == 90 and ds == 0 and dk < 1e-3)
+
+
+def check_dp10(R):
+    T = load("s1_teleport")
+    R.head("预测 2：DP 热启动 10 步（瞬移执行）")
+    if not T:
+        R.note("还没有结果。")
+        return
+    for sc in SCENES:
+        k = by_seed(T, "cmd_kink_x100", method="dp_warm10", scene=sc, guide="none")
+        R.row(f"{sc}，不引导的最大拐折", "7.5–9", f"{mean(k):.2f}（NCA {mean(by_seed(T, 'cmd_kink_x100', method='nca_warm', scene=sc, guide='none')):.2f}，"
+              f"DP 3 步 {mean(by_seed(T, 'cmd_kink_x100', method='dp_warm', scene=sc, guide='none')):.2f}）", 7.5 <= mean(k) <= 9)
+    for sc in SCENES:
+        k = by_seed(T, "cmd_kink_x100", method="dp_warm10", scene=sc, guide="interleave", eta=0.3)
+        R.row(f"{sc}，interleave 0.3 的最大拐折", "10–13",
+              f"{mean(k):.2f}（NCA {mean(by_seed(T, 'cmd_kink_x100', method='nca_warm', scene=sc, guide='interleave', eta=0.3)):.2f}，"
+              f"DP 3 步 {mean(by_seed(T, 'cmd_kink_x100', method='dp_warm', scene=sc, guide='interleave', eta=0.3)):.2f}）",
+              10 <= mean(k) <= 13)
+    low = [(sc, g, mean(by_seed(T, "success", method="dp_warm10", scene=sc, guide=g, eta=eta)))
+           for sc in SCENES for g, eta in GUIDES]
+    bad = [f"{sc} {g} {100 * s:.1f}%" for sc, g, s in low if s < 0.985]
+    R.row("引导时的成功率", "≥ 98.5%", "全部 ≥ 98.5%" if not bad else "低于 98.5%：" + "，".join(bad), not bad)
+    for g, eta in GUIDES:
+        res, ok = [], True
+        for sc in SCENES:
+            w, n = wins(by_seed(T, "cmd_kink_x100", method="nca_warm", scene=sc, guide=g, eta=eta),
+                        by_seed(T, "cmd_kink_x100", method="dp_warm10", scene=sc, guide=g, eta=eta))
+            res.append(f"{sc} {w}/{n}")
+            ok &= w >= 4 if sc in ("random2", "left") else True
+        R.row(f"NCA 拐折低于 DP 10 步的种子数（{g} {eta:g}）", "random2、left 都 ≥ 4/5（约 70%）", "，".join(res), ok)
+
+
+def ratio(a, b):
+    return mean(a) / mean(b) if mean(b) else float("nan")
+
+
+def check_main(R, tag="s1_main", title="预测 3：IR-SIM、解析代价、主设置（0.4 秒）"):
+    M, T = load(tag), load("s1_teleport")
+    R.head(title)
+    if not M:
+        R.note("还没有结果。")
+        return
+    out_rng, drops, gaps = [], [], []
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            s = {m: mean(by_seed(M, "success", method=m, scene=sc, guide=g, eta=eta)) for m in NAME}
+            t = {m: mean(by_seed(T, "success", method=m, scene=sc, guide=g, eta=eta)) for m in NAME}
+            out_rng += [f"{sc} {g} {NAME[m]} {100 * s[m]:.1f}%" for m in NAME if not 0.96 <= s[m] <= 0.995]
+            drops += [100 * (t[m] - s[m]) for m in NAME]
+            gaps += [100 * abs(s["nca_warm"] - s[m]) for m in ("dp_warm", "dp_warm10")]
+    R.row("成功率（引导时）", "96–99.5%", "都在范围内" if not out_rng else "范围外：" + "，".join(out_rng), not out_rng)
+    R.row("比瞬移执行低", "0–3 个点", f"{min(drops):+.1f} 到 {max(drops):+.1f} 个点", min(drops) >= -0.5 and max(drops) <= 3)
+    R.row("NCA 和 DP（3 步、10 步）的成功率差", "≤ 1.5 个点", f"最大 {max(gaps):.1f} 个点", max(gaps) <= 1.5)
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            k = {m: mean(by_seed(M, "cmd_kink_x100", method=m, scene=sc, guide=g, eta=eta)) for m in NAME}
+            R.row(f"{sc} {g}：航点拐折的排序", "NCA < DP 10 步 < DP 3 步",
+                  f"NCA {k['nca_warm']:.2f}，DP10 {k['dp_warm10']:.2f}，DP3 {k['dp_warm']:.2f}",
+                  k["nca_warm"] < k["dp_warm10"] < k["dp_warm"])
+    lower = [f"{sc} {g} {NAME[m]}" for sc in SCENES for g, eta in GUIDES for m in NAME
+             if not mean(by_seed(M, "exec_kink_x100", method=m, scene=sc, guide=g, eta=eta))
+             < mean(by_seed(M, "cmd_kink_x100", method=m, scene=sc, guide=g, eta=eta))]
+    R.row("执行拐折比航点拐折小", "全部", "全部" if not lower else "不成立：" + "，".join(lower), not lower)
+    for g, eta in GUIDES:
+        res, ok, rs, tr = [], True, [], []
+        for sc in SCENES:
+            a = by_seed(M, "exec_kink_x100", method="nca_warm", scene=sc, guide=g, eta=eta)
+            b = by_seed(M, "exec_kink_x100", method="dp_warm", scene=sc, guide=g, eta=eta)
+            w, n = wins(a, b)
+            res.append(f"{sc} {w}/{n}")
+            ok &= w >= 4
+            rs.append(ratio(b, a))
+            tr.append(ratio(by_seed(T, "cmd_kink_x100", method="dp_warm", scene=sc, guide=g, eta=eta),
+                            by_seed(T, "cmd_kink_x100", method="nca_warm", scene=sc, guide=g, eta=eta)))
+        R.row(f"{g}：NCA 执行拐折低于 DP 3 步的种子数", "每个场景 ≥ 4/5", "，".join(res), ok)
+        R.row(f"{g}：DP 3 步 / NCA 的执行拐折", "1.3–1.6（瞬移约 1.9）",
+              "，".join(f"{sc} {r:.2f}（瞬移 {t:.2f}）" for sc, r, t in zip(SCENES, rs, tr)),
+              all(1.3 <= r <= 1.6 for r in rs))
+    for key, lo, hi, label in (("track_mean", 0.2, 0.6, "跟踪误差（平均）"), ("rms_jerk", 0.2, 0.5, "RMS 加加速度")):
+        res, ok = [], True
+        for sc in SCENES:
+            for g, eta in GUIDES:
+                r = ratio(by_seed(M, key, method="dp_warm", scene=sc, guide=g, eta=eta),
+                          by_seed(M, key, method="nca_warm", scene=sc, guide=g, eta=eta)) - 1
+                res.append(f"{sc} {g} {100 * r:+.0f}%")
+                ok &= lo <= r <= hi
+        R.row(f"DP 3 步比 NCA 的{label}", f"大 {100 * lo:.0f}–{100 * hi:.0f}%", "，".join(res), ok)
+    res, ok = [], True
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            a = mean(by_seed(M, "sat_frac", method="nca_warm", scene=sc, guide=g, eta=eta))
+            b = mean(by_seed(M, "sat_frac", method="dp_warm", scene=sc, guide=g, eta=eta))
+            res.append(f"{sc} {g} {100 * b:.1f}% 对 {100 * a:.1f}%")
+            ok &= b > a
+    R.row("加速度饱和（DP 3 步对 NCA）", "DP 3 步更多", "，".join(res), ok)
+    res, ok = [], True
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            d = 100 * (mean(by_seed(M, "clear_min", method="dp_warm", scene=sc, guide=g, eta=eta))
+                       - mean(by_seed(M, "clear_min", method="nca_warm", scene=sc, guide=g, eta=eta)))
+            res.append(f"{sc} {g} {d:+.1f}")
+            ok &= abs(d) <= 2
+    R.row("最小间隙（DP 3 步 − NCA，cm）", "相差 ≤ 2 cm", "，".join(res), ok)
+
+
+def check_fast(R):
+    F = load("s1_fast")
+    R.head("预测 4：快档（每个航点 0.2 秒）")
+    if not F:
+        R.note("还没有结果。")
+        return
+    s = [(sc, m, mean(by_seed(F, "success", method=m, scene=sc, guide="interleave", eta=0.3))) for sc in SCENES for m in NAME]
+    R.row("interleave 0.3 的成功率", "90–98%", "，".join(f"{sc} {NAME[m]} {100 * v:.1f}%" for sc, m, v in s),
+          all(0.90 <= v <= 0.98 for _, _, v in s))
+    rs = [(sc, g, ratio(by_seed(F, "exec_kink_x100", method="dp_warm", scene=sc, guide=g, eta=eta),
+                        by_seed(F, "exec_kink_x100", method="nca_warm", scene=sc, guide=g, eta=eta)))
+          for sc in SCENES for g, eta in GUIDES]
+    R.row("DP 3 步 / NCA 的执行拐折", "≤ 1.3", "，".join(f"{sc} {g} {r:.2f}" for sc, g, r in rs), all(r <= 1.3 for *_, r in rs))
+    tm = [mean(by_seed(F, "track_mean", method=m, scene=sc, guide=g, eta=eta)) for sc in SCENES for g, eta in GUIDES for m in NAME]
+    R.row("平均跟踪误差", "10–20 cm", f"{100 * min(tm):.1f}–{100 * max(tm):.1f} cm", all(0.10 <= v <= 0.20 for v in tm))
+
+
+def check_lidar(R):
+    L, M = load("s1_lidar"), load("s1_main")
+    R.head("预测 5：LiDAR（主设置）")
+    if not L or not M:
+        R.note("还没有结果。")
+        return
+    for cost, lo, hi, pred in (("lidar0", -1, 1, "差 ≤ 1 个点"), ("lidar5", 0.5, 2, "低 0.5–2 个点"), ("lidar10", 2, 6, "低 2–6 个点")):
+        d, dc = [], []
+        for sc in SCENES:
+            for g, eta in GUIDES:
+                for m in NAME:
+                    a = mean(by_seed(M, "success", method=m, scene=sc, guide=g, eta=eta))
+                    b = mean(by_seed(L, "success", method=m, scene=sc, guide=g, eta=eta, cost=cost))
+                    ca = mean(by_seed(M, "collision", method=m, scene=sc, guide=g, eta=eta))
+                    cb = mean(by_seed(L, "collision", method=m, scene=sc, guide=g, eta=eta, cost=cost))
+                    d.append(100 * (a - b))
+                    dc.append(100 * (cb - ca))
+        R.row(f"{cost} 对解析代价的成功率", pred, f"低 {np.mean(d):.1f} 个点（{min(d):.1f} 到 {max(d):.1f}），碰撞多 {np.mean(dc):.1f} 个点",
+              lo <= np.mean(d) <= hi if cost != "lidar0" else max(abs(min(d)), abs(max(d))) <= 1)
+    for key, lab in (("pass_flips", "绕行侧改变（固定坐标，第 21.2 节的定义）"), ("side_flips", "绕行侧翻转（旧定义）")):
+        fl = {c: np.mean([mean(by_seed(L, key, method=m, scene=sc, guide=g, eta=eta, cost=c))
+                          for sc in SCENES for g, eta in GUIDES for m in NAME]) for c in ("lidar0", "lidar5", "lidar10")}
+        up = fl["lidar10"] / fl["lidar0"] - 1
+        # 预测没说多少算“增多”；这里按 σ = 10 cm 比 σ = 0 多 20% 以上算（看过结果后定的门槛，NOTES 第 21.4 节有说明）
+        ok = True if fl["lidar0"] < fl["lidar5"] < fl["lidar10"] and up >= 0.2 else ("错：基本不变" if abs(up) < 0.2 else False)
+        R.row(f"{lab}随噪声", "增多", "，".join(f"{c} {v:.3f}" for c, v in fl.items()) + f"（σ 10 对 σ 0：{100 * up:+.0f}%）", ok)
+    for key, label in (("exec_kink_x100", "执行拐折"), ("track_mean", "跟踪误差")):
+        res, ok = [], True
+        for c in ("lidar5", "lidar10"):
+            for sc in SCENES:
+                for g, eta in GUIDES:
+                    w, n = wins(by_seed(L, key, method="nca_warm", scene=sc, guide=g, eta=eta, cost=c),
+                                by_seed(L, key, method="dp_warm", scene=sc, guide=g, eta=eta, cost=c))
+                    res.append(f"{c} {sc} {g} {w}/{n}")
+                    ok &= w >= 4
+        R.row(f"NCA 的{label}低于 DP 3 步（种子数）", "≥ 4/5", "，".join(res), ok)
+    res, ok = [], True
+    for c in ("lidar5", "lidar10"):
+        v = {m: np.mean([mean(by_seed(L, "pass_flips", method=m, scene=sc, guide=g, eta=eta, cost=c))
+                         for sc in SCENES for g, eta in GUIDES]) for m in NAME}
+        res.append(f"{c}：NCA {v['nca_warm']:.2f}，DP3 {v['dp_warm']:.2f}，DP10 {v['dp_warm10']:.2f}")
+        ok &= v["nca_warm"] < v["dp_warm"]
+    R.row("NCA 的绕行侧改变比 DP 3 步少（固定坐标）", "是（约 60%）", "，".join(res), ok)
+
+
+def check_moving(R):
+    V = load("s2_main")
+    R.head("预测 6：移动障碍（主设置）")
+    if not V:
+        R.note("还没有结果。")
+        return
+    c = {m: mean(by_seed(V, "collision", method=m, scene="moving", guide="none")) for m in NAME}
+    R.row("不引导时的碰撞", "30–60%", "，".join(f"{NAME[m]} {100 * v:.1f}%" for m, v in c.items()), all(0.3 <= v <= 0.6 for v in c.values()))
+    s = {m: mean(by_seed(V, "success", method=m, scene="moving", guide="interleave", eta=0.3, cost="analytic")) for m in NAME}
+    R.row("interleave 0.3（解析代价）的成功率", "75–92%", "，".join(f"{NAME[m]} {100 * v:.1f}%" for m, v in s.items()),
+          all(0.75 <= v <= 0.92 for v in s.values()))
+    R.row("NCA 和 DP 的成功率差", "≤ 4 个点", f"最大 {100 * max(abs(s['nca_warm'] - s[m]) for m in ('dp_warm', 'dp_warm10')):.1f} 个点",
+          max(abs(s["nca_warm"] - s[m]) for m in ("dp_warm", "dp_warm10")) <= 0.04)
+    k = {m: mean(by_seed(V, "exec_kink_x100", method=m, scene="moving", guide="interleave", eta=0.3, cost="analytic")) for m in NAME}
+    R.row("执行拐折", "NCA 最低", "，".join(f"{NAME[m]} {v:.2f}" for m, v in k.items()), k["nca_warm"] < min(k["dp_warm"], k["dp_warm10"]))
+    d = [100 * (mean(by_seed(V, "success", method=m, scene="moving", guide=g, eta=eta, cost="analytic"))
+                - mean(by_seed(V, "success", method=m, scene="moving", guide=g, eta=eta, cost="lidar5"))) for g, eta in GUIDES for m in NAME]
+    R.row("LiDAR σ = 5 cm 比解析代价", "低 3–8 个点", f"低 {np.mean(d):.1f} 个点（{min(d):.1f} 到 {max(d):.1f}）", 3 <= np.mean(d) <= 8)
+
+
+def explore_margin(R):
+    """不是预测：看过主设置的结果后追加的（NOTES 第 21.2 节）。"""
+    M, X = load("s1_main"), load("s1_main_m05")
+    R.L += ["", "## 探索（看过主设置之后加的）：代价的 margin 加上机器人半径（0.03 → 0.05，主设置、解析代价）"]
+    if not X:
+        R.note("还没有结果。")
+        return
+    R.L += ["", "| 场景 | 引导 | 方法 | 成功率 | 碰撞 | 执行拐折 | 间隙 < 5 cm |", "|---|---|---|---|---|---|---|"]
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            for m in NAME:
+                def f(rows, k):
+                    return mean(by_seed(rows, k, method=m, scene=sc, guide=g, eta=eta))
+                R.L.append(f"| {sc} | {g} {eta:g} | {NAME[m]} | {100 * f(M, 'success'):.1f}% → {100 * f(X, 'success'):.1f}% | "
+                           f"{100 * f(M, 'collision'):.1f}% → {100 * f(X, 'collision'):.1f}% | "
+                           f"{f(M, 'exec_kink_x100'):.2f} → {f(X, 'exec_kink_x100'):.2f} | "
+                           f"{100 * f(M, 'near_miss'):.1f}% → {100 * f(X, 'near_miss'):.1f}% |")
+    explore_lidar_margin(R, X)
+
+
+def explore_lidar_margin(R, X):
+    """第二批探索（看过 LiDAR 的结果后加的，NOTES 第 21.4 节）：margin 0.05 + LiDAR。预测是跑之前写的，比较对象是 s1_main_m05。"""
+    L, Y = load("s1_lidar"), load("s1_lidar_m05")
+    R.L += ["", "## 探索（看过 LiDAR 之后加的）：margin 0.05 + LiDAR σ = 5、10 cm"]
+    if not Y or not X:
+        R.note("还没有结果。")
+        return
+    R.L += ["", "成功率（%），NCA 再生 / DP 3 步 / DP 10 步；箭头左边是 margin 0.03，右边是 margin 0.05。", "",
+            "| 场景 | 引导 | 解析代价 | σ = 5 cm | σ = 10 cm |", "|---|---|---|---|---|"]
+    M = load("s1_main")
+
+    def s(rows, m, sc, g, eta, cost):
+        kw = dict(cost=cost) if cost != "analytic" else {}
+        return 100 * mean(by_seed(rows, "success", method=m, scene=sc, guide=g, eta=eta, **kw))
+
+    for sc in SCENES:
+        for g, eta in GUIDES:
+            cells = []
+            for cost, old, new in (("analytic", M, X), ("lidar5", L, Y), ("lidar10", L, Y)):
+                cells.append(" / ".join(f"{s(old, m, sc, g, eta, cost):.1f}" for m in NAME) + " → "
+                             + " / ".join(f"{s(new, m, sc, g, eta, cost):.1f}" for m in NAME))
+            R.L.append(f"| {sc} | {g} {eta:g} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    R.table = False
+
+    def drop(cost, g, eta):
+        return [s(X, m, sc, g, eta, "analytic") - s(Y, m, sc, g, eta, cost) for sc in SCENES for m in NAME]
+
+    d = drop("lidar5", "post", 0.1)
+    R.row("σ = 5 cm，post 比解析代价（都是 margin 0.05）低", "≤ 5 个点（margin 0.03 时 20.2）",
+          f"平均 {np.mean(d):.1f}（{min(d):.1f} 到 {max(d):.1f}）", np.mean(d) <= 5)
+    d = drop("lidar5", "interleave", 0.3)
+    R.row("σ = 5 cm，interleave 比解析代价低", "≤ 3 个点", f"平均 {np.mean(d):.1f}（{min(d):.1f} 到 {max(d):.1f}）", np.mean(d) <= 3)
+    d = drop("lidar10", "post", 0.1) + drop("lidar10", "interleave", 0.3)
+    R.row("σ = 10 cm 比解析代价低", "平均 5–20 个点", f"平均 {np.mean(d):.1f}（{min(d):.1f} 到 {max(d):.1f}）", 5 <= np.mean(d) <= 20)
+    gap = [s(Y, "nca_warm", sc, "post", 0.1, "lidar5") - max(s(Y, m, sc, "post", 0.1, "lidar5") for m in ("dp_warm", "dp_warm10"))
+           for sc in SCENES]
+    R.row("σ = 5 cm，post：NCA 比两种 DP 里好的那个高", "≤ 3 个点（margin 0.03 时 left 高 10.4）",
+          "，".join(f"{sc} {v:+.1f}" for sc, v in zip(SCENES, gap)), max(gap) <= 3)
+
+
+def paired_rows(A, B):
+    """逐回合配对（同一起点和障碍）：A、B 是两种方式的行（同一组种子），a 成功、b 失败的回合数，反过来的回合数，
+    双侧符号检验的 p。把各个种子混在一起算，没考虑种子间的相关，只作参考。需要 --save_episodes 存的逐回合结果。"""
+    bm = {r["seed"]: r for r in B}
+    n_ab = n_ba = 0
+    for ra in A:
+        rb = bm.get(ra["seed"])
+        if rb is None or "episodes" not in ra or "episodes" not in rb:
+            continue
+        for ea, eb in zip(ra["episodes"], rb["episodes"]):
+            n_ab += ea["status"] == 1 and eb["status"] != 1
+            n_ba += eb["status"] == 1 and ea["status"] != 1
+    n, k = n_ab + n_ba, min(n_ab, n_ba)
+    p = min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n) if n else float("nan")
+    return n_ab, n_ba, p
+
+
+def paired(rows, a, b, **kw):
+    """同一个结果文件里两种方法的逐回合配对，见 paired_rows。"""
+    return paired_rows(sel(rows, method=a, **kw), sel(rows, method=b, **kw))
+
+
+def collision_sources(z, G="interleave_0.3", methods=None):
+    """--stage paths 的轨迹里，每种方法的碰撞回合：撞上前 0.5 秒（5 个仿真步）内偏离参考的最大值（m），
+    和撞的是什么（碰撞后那一步的位置离哪个障碍表面最近：矩形的角、矩形的边，还是圆）。REF[t] 对 P[t]。"""
+    out = {}
+    for m in methods or NAME:
+        k = f"{m}__{G}__"
+        if k + "status" not in z.files:
+            continue
+        devs, objs = [], []
+        for e in np.flatnonzero(z[k + "status"] == 2):
+            L = int(z[k + "nstep"][e])
+            P, REF = z[k + "P"][e], z[k + "REF"][e]
+            err = np.linalg.norm(REF[max(0, L - 5):L] - P[max(0, L - 5):L], axis=1)
+            devs.append(float(err.max()) if len(err) else float("nan"))
+            p = P[L]
+            q = np.abs(p - 5.0) - np.array([1.1, 0.75])                      # 中央矩形（世界坐标）
+            d_box = np.linalg.norm(np.maximum(q, 0.0)) + min(q.max(), 0.0)
+            c = z["circ"][e]
+            d_c = np.linalg.norm(p - (c[:, :2] * 5 + 5), axis=1) - c[:, 2] * 5
+            objs.append(("矩形角" if (q > 0).all() else "矩形边") if d_box <= d_c.min() else "圆")
+        out[m] = dict(n=len(devs), dev=np.array(devs), obj=objs)
+    return out
+
+
+def check_random4(R):
+    """第 21.8 节：多圆场景 random4。预测是跑之前写的；“random2 的同一格”指同一个 tag、同样的代价和引导。"""
+    T, M, F, L = load("s1_teleport"), load("s1_main"), load("s1_fast"), load("s1_lidar")
+    X, Y = load("s1_main_m05"), load("s1_lidar_m05")
+    R.head("第 21.8 节：多圆场景 random4（预测是跑之前写的）")
+    if not sel(X, scene="random4"):
+        R.note("还没有结果。")
+        return
+    I, P = dict(guide="interleave", eta=0.3), dict(guide="post", eta=0.1)
+    settings = [("瞬移", T, {}, True), ("IR-SIM margin 0.15 m", M, {}, True), ("快档", F, {}, True),
+                ("LiDAR σ 0（margin 0.15 m）", L, dict(cost="lidar0"), False),
+                ("LiDAR σ 5 cm（margin 0.15 m）", L, dict(cost="lidar5"), False),
+                ("LiDAR σ 10 cm（margin 0.15 m）", L, dict(cost="lidar10"), False),
+                ("margin 0.25 m", X, {}, False), ("margin 0.25 m + σ 5 cm", Y, dict(cost="lidar5"), False),
+                ("margin 0.25 m + σ 10 cm", Y, dict(cost="lidar10"), False)]
+
+    def s(rows, m, sc, **kw):
+        return 100 * mean(by_seed(rows, "success", method=m, scene=sc, **kw))
+
+    # 成功率总表（不是预测）
+    for gname, gkw in (("interleave 0.3", I), ("post 0.1", P)):
+        R.L += ["", f"成功率（%，NCA 再生 / DP 3 步 / DP 10 步），{gname}：", "",
+                "| 设置 | random2 | random4 | random4 上 NCA 高于 DP 10 步的种子 |", "|---|---|---|---|"]
+        for lab, rows, kw, _ in settings:
+            w, n = wins(by_seed(rows, "success", method="dp_warm10", scene="random4", **gkw, **kw),
+                        by_seed(rows, "success", method="nca_warm", scene="random4", **gkw, **kw))
+            R.L.append(f"| {lab} | " + " | ".join(" / ".join(f"{s(rows, m, sc, **gkw, **kw):.1f}" for m in NAME)
+                                                  for sc in ("random2", "random4")) + f" | {w}/{n} |")
+    R.L.append("")
+    R.table = False
+    # 预测 1：难度
+    worse = []
+    for lab, rows, kw, has_none in settings:
+        for gname, gkw in ([("不引导", dict(guide="none"))] if has_none else []) + [("interleave", I), ("post", P)]:
+            a = np.mean([s(rows, m, "random4", **gkw, **kw) for m in NAME])
+            b = np.mean([s(rows, m, "random2", **gkw, **kw) for m in NAME])
+            if not a < b:
+                worse.append(f"{lab} {gname} {a:.1f} 对 {b:.1f}")
+    R.row("1. 三种方法平均的成功率低于 random2 的同一格", "每个设置、每种引导都低",
+          "都低" if not worse else "不低于 random2：" + "，".join(worse), not worse)
+    nn = {f"{lab} {NAME[m]}": s(rows, m, "random4", guide="none") for lab, rows in (("主设置", M), ("快档", F)) for m in NAME}
+    R.row("1. IR-SIM 里不引导的成功率", "≤ 5%", "，".join(f"{k} {v:.1f}%" for k, v in nn.items()), max(nn.values()) <= 5)
+    a, b = s(X, "nca_warm", "random4", **I), s(X, "dp_warm10", "random4", **I)
+    R.row("1. margin 0.25 m、interleave 0.3 的成功率", "NCA 85–96%，DP 10 步 75–92%", f"NCA {a:.1f}%，DP 10 步 {b:.1f}%",
+          85 <= a <= 96 and 75 <= b <= 92)
+
+    def gap(rows, dp, **kw):
+        nca = by_seed(rows, "success", method="nca_warm", scene="random4", **kw)
+        d = by_seed(rows, "success", method=dp, scene="random4", **kw)
+        k = sorted(set(nca) & set(d))
+        v = 100 * np.array([nca[i] - d[i] for i in k])
+        return (float(v.mean()) if len(v) else float("nan")), int((v > 0).sum()), len(v)
+
+    # 预测 2：主表
+    g10, w10, n10 = gap(X, "dp_warm10", **I)
+    g3, w3, n3 = gap(X, "dp_warm", **I)
+    R.row("2. 主表（margin 0.25 m、interleave 0.3）：NCA 对 DP 10 步", "≥ 4/5 个种子更高，平均高 ≥ 3 个点（约 65%）",
+          f"高 {g10:+.1f} 个点，{w10}/{n10} 个种子", w10 >= 4 and g10 >= 3)
+    R.row("2. 同上，差距不小于 random2 的 5.4 个点", "约 45%", f"{g10:+.1f}", g10 >= 5.4)
+    R.row("2. 同上，NCA 对 DP 3 步", "≥ 4/5 个种子，≥ 3 个点", f"高 {g3:+.1f} 个点，{w3}/{n3} 个种子", w3 >= 4 and g3 >= 3)
+    rule = ("论文写“两个及更多随机圆的场景”" if w10 >= 4 and g10 >= 3 else
+            "方向成立但弱，照实写数字" if w10 >= 4 else "说法收窄成“两个随机圆的场景”，random4 作为反例照实写")
+    R.note(f"决定规则（跑之前定的）：{rule}。")
+    R.table = False
+    # 预测 3：其他设置
+    for lab, rows, kw, pred, ok_fn in (
+            ("瞬移", T, {}, "NCA 高 0–6 个点", lambda g, w, n: 0 <= g <= 6),
+            ("IR-SIM margin 0.15 m", M, {}, "NCA 更高，≥ 4/5 个种子", lambda g, w, n: w >= 4),
+            ("margin 0.25 m + σ 5 cm", Y, dict(cost="lidar5"), "NCA 更高，≥ 4/5 个种子", lambda g, w, n: w >= 4),
+            ("margin 0.25 m + σ 10 cm", Y, dict(cost="lidar10"), "NCA 更高，≥ 4/5 个种子", lambda g, w, n: w >= 4),
+            ("快档", F, {}, "NCA 高 ≥ 5 个点，≥ 4/5 个种子", lambda g, w, n: g >= 5 and w >= 4),
+            ("margin 0.15 m + σ 5 cm", L, dict(cost="lidar5"), "相差 ≤ 3 个点", lambda g, w, n: abs(g) <= 3),
+            ("margin 0.15 m + σ 10 cm", L, dict(cost="lidar10"), "不预测", None)):
+        g, w, n = gap(rows, "dp_warm10", **I, **kw)
+        R.row(f"3. {lab}，interleave：NCA 对 DP 10 步", pred, f"{g:+.1f} 个点，{w}/{n} 个种子更高",
+              "—" if ok_fn is None else ok_fn(g, w, n))
+    g, w, n = gap(X, "dp_warm10", **P)
+    R.row("4. margin 0.25 m、post 0.1：NCA 对 DP 10 步", "相差 ≤ 3 个点", f"{g:+.1f} 个点，{w}/{n} 个种子更高", abs(g) <= 3)
+    # 预测 5：噪声（三种方法平均，比较对象是同 margin 的解析代价）
+    dr = {(c, gn): np.mean([s(X, m, "random4", **gk) - s(Y, m, "random4", cost=c, **gk) for m in NAME])
+          for c in ("lidar5", "lidar10") for gn, gk in (("interleave", I), ("post", P))}
+    R.row("5. σ = 5 cm（margin 0.25 m）比解析代价低", "post ≤ 5 个点，interleave ≤ 3 个点",
+          f"post {dr['lidar5', 'post']:.1f}，interleave {dr['lidar5', 'interleave']:.1f}",
+          dr["lidar5", "post"] <= 5 and dr["lidar5", "interleave"] <= 3)
+    R.row("5. σ = 10 cm：post 掉的点数 ≥ interleave 的 2 倍", "是",
+          f"post {dr['lidar10', 'post']:.1f}，interleave {dr['lidar10', 'interleave']:.1f}",
+          dr["lidar10", "post"] >= 2 * dr["lidar10", "interleave"])
+    # 预测 6、7：一致性和路径（margin 0.25 m、解析代价、interleave 0.3）
+    pf = {m: by_seed(X, "pass_flips", method=m, scene="random4", **I) for m in NAME}
+    w, n = wins(pf["nca_warm"], pf["dp_warm10"])
+    R.row("6. 绕行侧改变：NCA ≤ DP 10 步的一半，≥ 4/5 个种子更少", "约 70%",
+          f"NCA {mean(pf['nca_warm']):.3f}，DP 3 步 {mean(pf['dp_warm']):.3f}，DP 10 步 {mean(pf['dp_warm10']):.3f}；{w}/{n}",
+          mean(pf["nca_warm"]) <= 0.5 * mean(pf["dp_warm10"]) and w >= 4)
+    res, ok = [], True
+    for key, lab, sc_ in (("exec_kink_x100", "执行拐折", 1.0), ("track_max", "最大跟踪误差（cm）", 100.0)):
+        a, b = by_seed(X, key, method="nca_warm", scene="random4", **I), by_seed(X, key, method="dp_warm10", scene="random4", **I)
+        w, n = wins(a, b)
+        res.append(f"{lab} NCA {sc_ * mean(a):.1f} 对 {sc_ * mean(b):.1f}（{w}/{n}）")
+        ok &= w >= 4
+    R.row("7. NCA 的执行拐折、最大跟踪误差低于 DP 10 步", "各 ≥ 4/5 个种子（约 65%）", "，".join(res), ok)
+    # 预测 8：碰撞来源（种子 0 的前 100 个回合）
+    for tag, lab in (("s1_main_m05", "margin 0.25 m"), ("s1_main", "margin 0.15 m")):
+        z = load_paths("random4", tag=tag)
+        if z is None:
+            R.note(f"{lab} 的轨迹还没有。")
+            R.table = False
+            continue
+        cs = collision_sources(z)
+        desc = []
+        for m, c in cs.items():
+            objs = {o: c["obj"].count(o) for o in ("矩形角", "矩形边", "圆") if o in c["obj"]}
+            desc.append(f"{NAME[m]} 撞 {c['n']} 次（" + "、".join(f"{o} {k}" for o, k in objs.items()) +
+                        (f"；偏离中位数 {100 * np.median(c['dev']):.0f} cm，≥ 30 cm 的 {int((c['dev'] >= 0.3).sum())} 次" if c["n"] else "") + "）")
+        c10, cn = cs["dp_warm10"], cs["nca_warm"]
+        ok = (c10["n"] > cn["n"] and c10["n"] > 0 and (c10["dev"] >= 0.3).mean() > 0.5) if tag == "s1_main_m05" else "—"
+        R.row(f"8. 碰撞来源（{lab}，interleave 0.3，种子 0 的前 100 个回合）",
+              "DP 10 步撞得比 NCA 多，其中一半以上偏离参考 ≥ 30 cm" if tag == "s1_main_m05" else "（对照，不是预测）",
+              "；".join(desc), ok)
+    # 逐回合配对（不是预测）
+    R.L += ["", "逐回合配对（random4，同一起点和障碍，5 个种子 × 500 回合；把种子混在一起算，只作参考）：", "",
+            "| 设置 | 引导 | NCA 成功、DP 3 步失败 / 反过来 | p | NCA 成功、DP 10 步失败 / 反过来 | p |", "|---|---|---|---|---|---|"]
+    for lab, rows in (("margin 0.15 m", M), ("margin 0.25 m", X)):
+        for gname, gk in (("interleave 0.3", I), ("post 0.1", P)):
+            cells = []
+            for dp in ("dp_warm", "dp_warm10"):
+                ab, ba, p = paired(rows, "nca_warm", dp, scene="random4", **gk)
+                cells += [f"{ab} / {ba}", f"{p:.2g}"]
+            R.L.append(f"| {lab} | {gname} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    R.table = False
+    # 按圆和矩形之间最窄的缝分组（不是预测）：缝不够机器人加 margin 通过时，只能从圆的外侧绕
+    gmin = random4_gaps()
+    if gmin is None:
+        return
+    bins = GAP_BINS
+    n_bin = [sum(int(((g >= lo) & (g < hi)).sum()) for g in gmin.values()) for _, lo, hi in bins]
+    R.L += ["", "按圆和矩形之间最窄的缝（四个圆里最窄的那个）分组的成功率（random4，种子 0–4 × 500 回合；不是预测）。"
+            f"回合数：{'，'.join(f'{b[0]} {n}' for b, n in zip(bins, n_bin))}。", "",
+            "| 设置 | 引导 | 方法 | " + " | ".join(f"缝 {b[0]}" for b in bins) + " |", "|---|---|---|---|---|---|"]
+    for lab, rows in (("margin 0.15 m", M), ("margin 0.25 m", X)):
+        for gname, gk in (("interleave 0.3", I), ("post 0.1", P)):
+            for m in NAME:
+                hit = by_gap(sel(rows, method=m, scene="random4", **gk), gmin)
+                R.L.append(f"| {lab} | {gname} | {NAME[m]} | "
+                           + " | ".join(f"{100 * a / n:.1f}%" if n else "–" for a, n in hit) + " |")
+    R.L.append("")
+    R.table = False
+
+
+GAP_BINS = [("< 0.3 m", 0.0, 0.3), ("0.3–0.5 m", 0.3, 0.5), ("≥ 0.5 m", 0.5, 99.0)]
+
+
+def scene_gaps(scene):
+    """{种子: 每个回合所有圆里离矩形最近的那个的缝宽（m）}；没有 <场景>_circles.npz 时返回 None。"""
+    C = load_circles(scene)
+    if C is None:
+        return None
+    return {s: box_gaps(C[f"seed{s}"]).min(-1) for s in range(5) if f"seed{s}" in C.files}
+
+
+def random4_gaps():
+    return scene_gaps("random4")
+
+
+def by_gap(rows, gmin):
+    """按缝宽（GAP_BINS）分组的 [成功回合数, 回合数]，rows 要有逐回合结果。"""
+    hit = np.zeros((len(GAP_BINS), 2))
+    for r in rows:
+        if "episodes" not in r or r["seed"] not in gmin:
+            continue
+        g = gmin[r["seed"]]
+        for e, ep in enumerate(r["episodes"]):
+            for bi, (_, lo, hi) in enumerate(GAP_BINS):
+                if lo <= g[e] < hi:
+                    hit[bi] += (ep["status"] == 1, 1)
+    return hit
+
+
+# ----------------------------------------------------------------------------- 第 21.9 节：DP 的 interleave 不重算 ε
+
+KNAME = {"dp_warm_keep": "DP 3 步保留 ε", "dp_warm10_keep": "DP 10 步保留 ε"}
+ETAS = (0.1, 0.3)
+TIME_KEYS = {"seconds", "ms_per_plan", "ms_per_sim_step", "seconds_make"}
+
+
+def job_key(r):
+    return r["method"], r["scene"], r["cost"], r["guide"], float(r["eta"]), int(r["seed"])
+
+
+def best_eta(rows, m, sc, **kw):
+    """η 0.1、0.3 里平均成功率高的那个（第 21.9 节没写 η 的预测都按它算）。返回 (η, {种子: 成功率})。"""
+    cand = [(mean(by_seed(rows, "success", method=m, scene=sc, guide="interleave", eta=e, **kw)), e) for e in ETAS]
+    cand = [c for c in cand if np.isfinite(c[0])]
+    if not cand:
+        return float("nan"), {}
+    e = max(cand)[1]
+    return e, by_seed(rows, "success", method=m, scene=sc, guide="interleave", eta=e, **kw)
+
+
+def seed_gap(a, b):
+    """{种子: 成功率} 两组逐种子相减（a − b，个点）：均值、a 更高的种子数、共同的种子数。"""
+    k = sorted(set(a) & set(b))
+    v = 100 * np.array([a[i] - b[i] for i in k])
+    return (float(v.mean()) if len(v) else float("nan")), int((v > 0).sum()), len(v)
+
+
+def best_placement(base, keep, m, sc):
+    """每种方法自己最好的放法（平均成功率最高）：NCA 在 interleave 0.3 和 post 0.1 里挑，
+    DP 另外加上保留 ε 的 interleave η 0.1、0.3（第 21.9 节）。返回 (放法, {种子: 成功率})。"""
+    cand = [(f"interleave 0.3", by_seed(base, "success", method=m, scene=sc, guide="interleave", eta=0.3)),
+            (f"post 0.1", by_seed(base, "success", method=m, scene=sc, guide="post", eta=0.1))]
+    if m != "nca_warm":
+        cand += [(f"保留 ε η {e:g}", by_seed(keep, "success", method=m + "_keep", scene=sc, guide="interleave", eta=e))
+                 for e in ETAS]
+    cand = [c for c in cand if c[1]]
+    return max(cand, key=lambda c: round(mean(c[1]), 9)) if cand else ("–", {})
+
+
+def check_keep(R):
+    """第 21.9 节：DP 的 interleave 推完 x0 预测以后不重算 ε（保留 ε，推动全部带进下一步）。预测是跑之前写的；
+    瞬移的基准是 s1_teleport（margin 0.15 m），IR-SIM 的基准是 s1_main_m05（margin 0.25 m）。"""
+    T, X = load("s1_teleport"), load("s1_main_m05")
+    KT, KX = load("s3_keep_teleport"), load("s3_keep_m05")
+    VT, VX = load("s3_verify_teleport"), load("s3_verify_m05")
+    R.head("第 21.9 节：DP 的 interleave 不重算 ε（预测是跑之前写的）")
+    if VT or VX:                          # 改过 GuidedDP 以后，默认实现（重算 ε）的结果要和原来逐项相同
+        n = bad = 0
+        for new, old in ((VT, T), (VX, X)):
+            ref = {job_key(r): r for r in old}
+            for r in new:
+                o, n = ref.get(job_key(r)), n + 1
+                bad += o is None or any(json.dumps(r.get(k), sort_keys=True) != json.dumps(o.get(k), sort_keys=True)
+                                        for k in (set(r) | set(o)) - TIME_KEYS)
+        R.row("核对：改过代码后，默认实现（重算 ε）的 DP", "和原来逐项相同（耗时除外，IR-SIM 的逐回合结果也比）",
+              f"{n} 次评估（瞬移 {len(VT)}，IR-SIM {len(VX)}），{bad} 次不同", n > 0 and bad == 0)
+    if not KT and not KX:
+        R.note("还没有结果。")
+        return
+    I3 = dict(guide="interleave", eta=0.3)
+
+    def s(rows, m, sc, **kw):
+        return 100 * mean(by_seed(rows, "success", method=m, scene=sc, **kw))
+
+    # 成功率总表（不是预测）
+    for lab, base, keep in (("瞬移（margin 0.15 m）", T, KT), ("IR-SIM（margin 0.25 m）", X, KX)):
+        R.L += ["", f"成功率（%），{lab}，interleave；“原来” = 推完重算 ε，η 0.3：", "",
+                "| 场景 | NCA η 0.3 | DP 3 步原来 | 保留 ε η 0.1 | 保留 ε η 0.3 | DP 10 步原来 | 保留 ε η 0.1 | 保留 ε η 0.3 "
+                "| post 0.1：NCA / DP 3 步 / DP 10 步 |", "|---|---|---|---|---|---|---|---|---|"]
+        for sc in FIG_SCENES:
+            cells = [s(base, "nca_warm", sc, **I3)]
+            for m in ("dp_warm", "dp_warm10"):
+                cells += [s(base, m, sc, **I3)] + [s(keep, m + "_keep", sc, guide="interleave", eta=e) for e in ETAS]
+            R.L.append(f"| {sc} | " + " | ".join(f"{v:.1f}" for v in cells) + " | "
+                       + " / ".join(f"{s(base, m, sc, guide='post', eta=0.1):.1f}" for m in NAME) + " |")
+    R.L.append("")
+    R.table = False
+    # 预测 1：瞬移
+    a, b = s(KT, "dp_warm10_keep", "random4", **I3), s(KT, "dp_warm10_keep", "random2", **I3)
+    R.row("1. 瞬移、interleave 0.3：DP 10 步保留 ε", "random4 ≥ 95%（原来 83.5），random2 ≥ 98.5%（原来 96.6）（约 75%）",
+          f"random4 {a:.1f}%，random2 {b:.1f}%", a >= 95 and b >= 98.5)
+    c = s(KT, "dp_warm_keep", "random4", **I3)
+    R.row("1. 瞬移、interleave 0.3：DP 3 步保留 ε，random4", "≥ 97.5%（原来 97.5）", f"{c:.1f}%", c >= 97.5)
+    to = max(((100 * mean(by_seed(KT, "timeout", method=m, scene=sc, guide="interleave", eta=e)), f"{KNAME[m]}，{sc}，η {e:g}")
+              for m in KNAME for sc in FIG_SCENES for e in ETAS), key=lambda t: -1 if not np.isfinite(t[0]) else t[0])
+    R.row("1. 瞬移：保留 ε 的超时", "所有场景、两种 η 都 ≤ 1%", f"最大 {to[0]:.1f}%（{to[1]}）", to[0] <= 1)
+    # 预测 2、3：random4、margin 0.25 m
+    nca = by_seed(X, "success", method="nca_warm", scene="random4", **I3)
+    e10, d10 = best_eta(KX, "dp_warm10_keep", "random4")
+    g, w, n = seed_gap(nca, d10)
+    v = 100 * mean(d10)
+    R.row("2. random4、margin 0.25 m：DP 10 步保留 ε（η 取 0.1、0.3 里好的）", "62–82%（原来 47.1）",
+          f"{v:.1f}%（η {e10:g}）", 62 <= v <= 82)
+    R.row("2. 同上：NCA（79.4%）高出的点数", "缩小一半以上，≤ 16（原来 32.3）（约 75%）", f"{g:+.1f}", g <= 16)
+    R.row("2. 同上：NCA 仍然更高", "≥ 4/5 个种子（约 60%）", f"{w}/{n} 个种子", w >= 4)
+    R.row("2. 同上：NCA 高 ≥ 3 个点且 ≥ 4/5 个种子", "约 45%", f"{g:+.1f} 个点，{w}/{n}", g >= 3 and w >= 4)
+    e3, d3 = best_eta(KX, "dp_warm_keep", "random4")
+    g3, w3, n3 = seed_gap(nca, d3)
+    v3 = 100 * mean(d3)
+    R.row("3. 同上，DP 3 步保留 ε（η 取好的）", "50–68%（原来 56.2）；NCA 仍高 ≥ 10 个点、5/5 个种子",
+          f"{v3:.1f}%（η {e3:g}）；NCA 高 {g3:+.1f} 个点，{w3}/{n3}", 50 <= v3 <= 68 and g3 >= 10 and w3 == n3 == 5)
+    # 预测 4：其他场景
+    e2, d2 = best_eta(KX, "dp_warm10_keep", "random2")
+    v2, nca2 = 100 * mean(d2), s(X, "nca_warm", "random2", **I3)
+    R.row("4. random2、margin 0.25 m：DP 10 步保留 ε（η 取好的）", "92–97%（原来 91.3），和 NCA（96.7）相差 ≤ 3 个点",
+          f"{v2:.1f}%（η {e2:g}），NCA 高 {nca2 - v2:+.1f}", 92 <= v2 <= 97 and abs(nca2 - v2) <= 3)
+    res, ok = [], True
+    for sc in ("left", "big"):
+        for m in KNAME:
+            e, d = best_eta(KX, m, sc)
+            res.append(f"{sc} {KNAME[m]} {100 * mean(d):.1f}（η {e:g}）")
+            ok &= 100 * mean(d) >= 97.5
+    R.row("4. left、big：两种步数保留 ε（η 取好的）", "都 ≥ 97.5%", "，".join(res), ok)
+    # 预测 5：一致性
+    pn = mean(by_seed(X, "pass_flips", method="nca_warm", scene="random4", **I3))
+    res, ok = [], True
+    for m in KNAME:
+        for e in ETAS:
+            v = mean(by_seed(KX, "pass_flips", method=m, scene="random4", guide="interleave", eta=e))
+            res.append(f"{KNAME[m]} η {e:g} {v:.3f}")
+            ok &= v >= 5 * pn
+    R.row("5. random4、margin 0.25 m：保留 ε 后 DP 的绕行侧改变（两种步数、两种 η）", f"都 ≥ NCA（{pn:.3f}）的 5 倍（约 80%）",
+          "，".join(res), ok)
+    # 决定规则：NCA 对 DP 10 步三种 interleave 里最好的那个
+    cands = [("原来的 interleave η 0.3", by_seed(X, "success", method="dp_warm10", scene="random4", **I3))]
+    cands += [(f"保留 ε η {e:g}", by_seed(KX, "success", method="dp_warm10_keep", scene="random4", guide="interleave", eta=e))
+              for e in ETAS]
+    lab, best = max(cands, key=lambda c: round(mean(c[1]), 9) if c[1] else -1)
+    g, w, n = seed_gap(nca, best)
+    rule = ("论文可以写“推动用同样的方式带进下一步时，NCA 仍更能接住边生成边加的修正”，interleave 的基线换成保留 ε 的 DP"
+            if g >= 3 and w >= 4 else
+            "interleave 下的大差距主要来自实现：论文写“推动全部带进去以后，interleave 分不出两种生成器”，主结论放在 post"
+            "（或每种方法最好的放法）和一致性上，主表里 DP 的 interleave 用最好的那种")
+    R.note(f"决定规则（跑之前定的）：random4、margin 0.25 m 上 DP 10 步三种 interleave 里最好的是{lab}（{100 * mean(best):.1f}%），"
+           f"NCA（interleave 0.3，{100 * mean(nca):.1f}%）高 {g:+.1f} 个点、{w}/{n} 个种子 → {rule}。")
+    R.table = False
+    # 路径和一致性（不是预测）：random4、margin 0.25 m、interleave
+    rows_v = [("NCA 再生 η 0.3", X, "nca_warm", 0.3)] + [(f"{NAME[m]}原来 η 0.3", X, m, 0.3) for m in ("dp_warm", "dp_warm10")]
+    rows_v += [(f"{KNAME[m]} η {e:g}", KX, m, e) for m in KNAME for e in ETAS]
+    R.L += ["", "random4、margin 0.25 m、interleave 的其他指标（种子均值；拐折、跟踪只在成功回合上算；不是预测）：", "",
+            "| 方式 | 成功率 | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | 绕行侧改变 | NCA 高于它的种子 |", "|---|---|---|---|---|---|---|"]
+    for lab, rows, m, e in rows_v:
+        kw = dict(method=m, scene="random4", guide="interleave", eta=e)
+        sw = "–" if m == "nca_warm" else "{1}/{2}".format(*seed_gap(nca, by_seed(rows, "success", **kw)))
+        R.L.append(f"| {lab} | {100 * mean(by_seed(rows, 'success', **kw)):.1f}% | {mean(by_seed(rows, 'cmd_kink_x100', **kw)):.1f} | "
+                   f"{mean(by_seed(rows, 'exec_kink_x100', **kw)):.1f} | {100 * mean(by_seed(rows, 'track_max', **kw)):.1f} | "
+                   f"{mean(by_seed(rows, 'pass_flips', **kw)):.3f} | {sw} |")
+    R.L.append("")
+    # 瞬移的计划拐折（不是预测）
+    R.L += ["瞬移（margin 0.15 m）、interleave 的计划最大拐折（成功回合）：", "",
+            "| 场景 | NCA η 0.3 | DP 3 步原来 | 保留 ε η 0.1 | 保留 ε η 0.3 | DP 10 步原来 | 保留 ε η 0.1 | 保留 ε η 0.3 |",
+            "|---|---|---|---|---|---|---|---|"]
+    for sc in FIG_SCENES:
+        cells = [mean(by_seed(T, "cmd_kink_x100", method="nca_warm", scene=sc, **I3))]
+        for m in ("dp_warm", "dp_warm10"):
+            cells += [mean(by_seed(T, "cmd_kink_x100", method=m, scene=sc, **I3))]
+            cells += [mean(by_seed(KT, "cmd_kink_x100", method=m + "_keep", scene=sc, guide="interleave", eta=e)) for e in ETAS]
+        R.L.append(f"| {sc} | " + " | ".join(f"{v:.1f}" for v in cells) + " |")
+    R.L.append("")
+    # 每种方法用自己最好的放法（不是预测），把保留 ε 算进去
+    R.L += ["每种方法用自己最好的放法（IR-SIM margin 0.25 m；NCA 在 interleave 0.3、post 0.1 里挑，DP 另外加上保留 ε 的 "
+            "interleave η 0.1、0.3；挑平均成功率最高的；不是预测）：", "",
+            "| 场景 | NCA 再生 | DP 3 步 | DP 10 步 | NCA 减 DP 10 步（个点） | NCA 更高的种子 |", "|---|---|---|---|---|---|"]
+    for sc in FIG_SCENES:
+        bp = {m: best_placement(X, KX, m, sc) for m in NAME}
+        g, w, n = seed_gap(bp["nca_warm"][1], bp["dp_warm10"][1])
+        R.L.append(f"| {sc} | " + " | ".join(f"{100 * mean(d):.1f}（{p}）" for p, d in bp.values()) + f" | {g:+.1f} | {w}/{n} |")
+    R.L.append("")
+    # 逐回合配对（不是预测）
+    R.L += ["逐回合配对（random4、margin 0.25 m，NCA 是 interleave 0.3；种子混在一起，只作参考）：", "",
+            "| 对比 | NCA 成功、对方失败 / 反过来 | p |", "|---|---|---|"]
+    A = sel(X, method="nca_warm", scene="random4", **I3)
+    for m in KNAME:
+        for e in ETAS:
+            ab, ba, p = paired_rows(A, sel(KX, method=m, scene="random4", guide="interleave", eta=e))
+            R.L.append(f"| NCA 对 {KNAME[m]} η {e:g} | {ab} / {ba} | {p:.2g} |")
+    R.L.append("")
+    # 按缝宽分组（不是预测）
+    gmin = random4_gaps()
+    if gmin is not None:
+        R.L += ["按圆和矩形之间最窄的缝分组的成功率（random4、margin 0.25 m、interleave；不是预测）：", "",
+                "| 方式 | " + " | ".join(f"缝 {b[0]}" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        for lab, rows, m, e in rows_v:
+            hit = by_gap(sel(rows, method=m, scene="random4", guide="interleave", eta=e), gmin)
+            R.L.append(f"| {lab} | " + " | ".join(f"{100 * a / k:.1f}%" if k else "–" for a, k in hit) + " |")
+        R.L.append("")
+    # 碰撞来源（种子 0 的前 100 个回合，不是预测）
+    zk, z0 = load_paths("random4", tag="s3_keep_m05"), load_paths("random4", tag="s1_main_m05")
+    if zk is not None:
+        R.L += ["碰撞来源（random4、margin 0.25 m、种子 0 的前 100 个回合；撞的是碰撞后那一步离得最近的障碍表面，"
+                "偏离 = 撞前 0.5 秒内离参考的最大值；不是预测）：", "",
+                "| 方式 | 碰撞 | 矩形角 / 矩形边 / 圆 | 偏离中位数（cm） | 偏离 ≥ 30 cm |", "|---|---|---|---|---|"]
+        srcs = []
+        if z0 is not None:
+            srcs += [(f"{NAME[m]} η 0.3", c) for m, c in collision_sources(z0).items()]
+        for e in ETAS:
+            srcs += [(f"{KNAME[m]} η {e:g}", c) for m, c in collision_sources(zk, f"interleave_{e:g}", KNAME).items()]
+        for lab, c in srcs:
+            R.L.append(f"| {lab} | {c['n']} | " + " / ".join(str(c["obj"].count(o)) for o in ("矩形角", "矩形边", "圆"))
+                       + (f" | {100 * np.median(c['dev']):.0f} | {int((c['dev'] >= 0.3).sum())} |" if c["n"] else " | – | – |"))
+        R.L.append("")
+    R.table = False
+
+
+# ----------------------------------------------------------------------------- 第 21.10 节：random4 上的 η 扫描
+
+ETA_I = (0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0)
+ETA_P = (0.03, 0.05, 0.1, 0.2, 0.3)
+VAR_I = {"nca_warm": "NCA 再生", "dp_warm": "DP 3 步原来", "dp_warm_keep": "DP 3 步保留 ε",
+         "dp_warm10": "DP 10 步原来", "dp_warm10_keep": "DP 10 步保留 ε"}
+N_ETA = (len(VAR_I) * len(ETA_I) + len(NAME) * len(ETA_P)) * 5          # 250 次评估
+
+
+def eta_opts(methods, guide):
+    return [(m, guide, e) for m in methods for e in (ETA_I if guide == "interleave" else ETA_P)]
+
+
+FAM = {"NCA interleave": eta_opts(["nca_warm"], "interleave"),
+       "DP interleave": eta_opts(["dp_warm", "dp_warm_keep", "dp_warm10", "dp_warm10_keep"], "interleave"),
+       "NCA post": eta_opts(["nca_warm"], "post"),
+       "DP post": eta_opts(["dp_warm", "dp_warm10"], "post")}
+FAM["NCA 两种放法"] = FAM["NCA interleave"] + FAM["NCA post"]
+FAM["DP 两种放法"] = FAM["DP interleave"] + FAM["DP post"]
+
+
+def olab(o):
+    m, g, e = o
+    return f"{VAR_I[m] if g == 'interleave' else NAME[m]}，{g} η {e:g}"
+
+
+def opt_success(E, o, half=None, scene="random4"):
+    """选项 o =（方法, 放法, η）的 {种子: 成功率}；half = 0 / 1 时只算前 / 后一半回合（逐回合结果）。"""
+    out = {}
+    for r in sel(E, method=o[0], scene=scene, guide=o[1], eta=o[2]):
+        if half is None:
+            out[r["seed"]] = r["success"]
+        else:
+            e = r["episodes"]
+            k = len(e) // 2
+            out[r["seed"]] = float(np.mean([x["status"] == 1 for x in (e[:k] if half == 0 else e[k:])]))
+    return out
+
+
+def pick(E, opts, half=None, scene="random4"):
+    """opts 里 5 个种子平均成功率最高的那个（half：只用前 / 后一半回合挑；一样高时取排在前面的，
+    均值先取到 1e-9，免得浮点误差决定打平时挑哪个）。返回 (选项, {种子: 成功率})。"""
+    best = (-1.0, None, {})
+    for o in opts:
+        d = opt_success(E, o, half, scene)
+        if len(d) == 5 and round(mean(d), 9) > best[0]:
+            best = (round(mean(d), 9), o, d)
+    return best[1], best[2]
+
+
+def cv_pick(E, opts, scene="random4"):
+    """二折交叉验证：在一半回合上挑（5 个种子合起来挑），在另一半上算，两半交换后合起来（两半一样大，合起来就是平均）。
+    返回 ({种子: 成功率}, [两次挑中的选项])。不会高于在全部回合上挑的成功率。"""
+    d, picks = {}, []
+    for fit in (0, 1):
+        o, _ = pick(E, opts, fit, scene)
+        picks.append(o)
+        for s, v in opt_success(E, o, 1 - fit, scene).items():
+            d[s] = d.get(s, 0.0) + v / 2
+    return d, picks
+
+
+def rule(g, w):
+    """第 21.10 节的决定规则：NCA 高 ≥ 3 个点、≥ 4/5 个种子 = 强；≥ 4/5 个种子但 < 3 个点 = 弱；否则不成立。"""
+    return "强" if g >= 3 and w >= 4 else ("弱" if w >= 4 else "不成立")
+
+
+RULE_ORDER = {"不成立": 0, "弱": 1, "强": 2}
+
+
+def compare(E, fa, fb, scene="random4"):
+    """两族选项各挑最好的（全部回合上挑，以及交叉验证），逐种子比较（fa − fb）。"""
+    (oa, da), (ob, db) = pick(E, FAM[fa], scene=scene), pick(E, FAM[fb], scene=scene)
+    (ca, pa), (cb, pb) = cv_pick(E, FAM[fa], scene), cv_pick(E, FAM[fb], scene)
+    g, w, n = seed_gap(da, db)
+    gc, wc, _ = seed_gap(ca, cb)
+    return dict(oa=oa, da=da, ob=ob, db=db, g=g, w=w, n=n, ca=ca, cb=cb, pa=pa, pb=pb, gc=gc, wc=wc)
+
+
+def check_eta(R):
+    """第 21.10 节：random4、IR-SIM margin 0.25 m、解析代价上的 η 扫描（tag s4_eta_m05）。预测是跑之前写的；
+    “最好的 η” = 5 个种子平均成功率最高的那个，同第 21.9 节。"""
+    E = load("s4_eta_m05")
+    R.head("第 21.10 节：random4 上的 η 扫描（预测是跑之前写的）")
+    if not E:
+        R.note("还没有结果。")
+        return
+    ref = {job_key(r): r for tag in ("s1_main_m05", "s3_keep_m05") for r in load(tag)}
+    n = bad = 0
+    for r in E:
+        o = ref.get(job_key(r))
+        if o is not None:
+            n += 1
+            bad += any(json.dumps(r.get(k), sort_keys=True) != json.dumps(o.get(k), sort_keys=True)
+                       for k in (set(r) | set(o)) - TIME_KEYS)
+    R.row("1. 核对：重跑的已有配置", "50 次评估和 `s1_main_m05`、`s3_keep_m05` 逐项相同（耗时除外，逐回合结果也比）",
+          f"{n} 次评估，{bad} 次不同", n == 50 and bad == 0)
+    R.L.append("")
+    R.table = False
+
+    def S(o, key="success", scale=100.0):
+        return scale * mean(by_seed(E, key, method=o[0], scene="random4", guide=o[1], eta=o[2]))
+
+    # 成功率总表（不是预测）
+    for guide, etas, ms in (("interleave", ETA_I, VAR_I), ("post", ETA_P, NAME)):
+        R.L += ["", f"成功率（%），random4，IR-SIM margin 0.25 m，{guide}（种子 0–4 的均值；粗体是这一行最好的，"
+                    "最后一栏的括号里是它 5 个种子的范围）：", "",
+                "| 方式 | " + " | ".join(f"η {e:g}" for e in etas) + " | 最好 |", "|---" * (len(etas) + 2) + "|"]
+        for m, lab in ms.items():
+            o, d = pick(E, eta_opts([m], guide))
+            cells = []
+            for e in etas:
+                v = S((m, guide, e))
+                cells.append("–" if not np.isfinite(v) else (f"**{v:.1f}**" if o and abs(e - o[2]) < 1e-9 else f"{v:.1f}"))
+            best = (f"η {o[2]:g}：{100 * mean(d):.1f}（{100 * min(d.values()):.1f}–{100 * max(d.values()):.1f}）"
+                    if o else "–")
+            R.L.append(f"| {lab} | " + " | ".join(cells) + f" | {best} |")
+    R.L.append("")
+    if len(E) < N_ETA:
+        R.note(f"还没跑完：{len(E)}/{N_ETA} 次评估。")
+        return
+    # 预测 2–5：各方法自己的 η 曲线
+    o, d = pick(E, FAM["NCA interleave"])
+    v = S(("nca_warm", "interleave", 0.05))
+    R.row("2. NCA，interleave：η 0.05", "低于 70%（推不开）", f"{v:.1f}%", v < 70)
+    R.row("2. NCA，interleave：最好的 η", "0.3、0.5 或 1，成功率 79–86%", f"η {o[2]:g}，{100 * mean(d):.1f}%",
+          o[2] in (0.3, 0.5, 1.0) and 79 <= 100 * mean(d) <= 86)
+    o, d = pick(E, eta_opts(["dp_warm10_keep"], "interleave"))
+    vb = 100 * mean(d)
+    R.row("3. DP 10 步保留 ε：最好的 η", "0.3 或 0.5，成功率 68–78%", f"η {o[2]:g}，{vb:.1f}%",
+          o[2] in (0.3, 0.5) and 68 <= vb <= 78)
+    v1 = S(("dp_warm10_keep", "interleave", 1.0))
+    R.row("3. DP 10 步保留 ε：η 1", "比最好的 η 低", f"{v1:.1f}%（最好的 {vb:.1f}%）", v1 < vb)
+    o, d = pick(E, eta_opts(["dp_warm_keep"], "interleave"))
+    vb = 100 * mean(d)
+    R.row("4. DP 3 步保留 ε：最好的 η", "0.1、0.15 或 0.2，成功率 68–74%", f"η {o[2]:g}，{vb:.1f}%",
+          o[2] in (0.1, 0.15, 0.2) and 68 <= vb <= 74)
+    res, ok = [], True
+    for m in ("dp_warm", "dp_warm10"):
+        (oa, da), (ob, db) = pick(E, eta_opts([m], "interleave")), pick(E, eta_opts([m + "_keep"], "interleave"))
+        res.append(f"{VAR_I[m]} {100 * mean(da):.1f}（η {oa[2]:g}）对保留 ε {100 * mean(db):.1f}（η {ob[2]:g}）")
+        ok &= mean(da) <= mean(db)
+    R.row("5. 原来的实现最好的成功率", "两种步数都不高于同步数、保留 ε 的最好成功率（约 70%）", "；".join(res), ok)
+    # 预测 6–8：NCA 对 DP
+    C = {k: compare(E, f"NCA {k}", f"DP {k}") for k in ("interleave", "post", "两种放法")}
+
+    def res_txt(c):
+        return (f"NCA {100 * mean(c['da']):.1f}（{olab(c['oa'])}）对 {100 * mean(c['db']):.1f}（{olab(c['ob'])}）："
+                f"{c['g']:+.1f} 个点，{c['w']}/{c['n']} 个种子")
+
+    c = C["interleave"]
+    R.row("6. interleave：NCA 最好的对 DP 最好的（两种步数、两种实现、7 个 η）", "NCA 高 ≥ 3 个点、≥ 4/5 个种子（约 55%）",
+          res_txt(c), c["g"] >= 3 and c["w"] >= 4)
+    R.row("6. 同上：高出的点数", "预计 3–10 个点", f"{c['g']:+.1f}", 3 <= c["g"] <= 10)
+    bests = {m: pick(E, eta_opts([m], "post"))[0][2] for m in NAME}
+    R.row("7. post：每种方法最好的 η", "0.1 或 0.2", "，".join(f"{NAME[m]} η {e:g}" for m, e in bests.items()),
+          all(e in (0.1, 0.2) for e in bests.values()))
+    c = C["post"]
+    R.row("7. post：NCA 最好的对 DP 两种步数里最好的", "NCA 高 ≥ 3 个点、≥ 4/5 个种子（约 60%）", res_txt(c),
+          c["g"] >= 3 and c["w"] >= 4)
+    c = C["两种放法"]
+    R.row("8. 每种方法最好的放法（interleave、post 和所有 η 里挑）", "NCA 高 ≥ 3 个点、≥ 4/5 个种子（约 55%）", res_txt(c),
+          c["g"] >= 3 and c["w"] >= 4)
+    # 预测 9：交叉验证
+    drops = []
+    for m, g in [(m, "interleave") for m in VAR_I] + [(m, "post") for m in NAME]:
+        opts = eta_opts([m], g)
+        _, d = pick(E, opts)
+        cvd, _ = cv_pick(E, opts)
+        v = 100 * (mean(d) - mean(cvd))
+        drops.append((0.0 if abs(v) < 0.05 else v, VAR_I[m] if g == "interleave" else f"{NAME[m]} post"))
+    mx = max(drops)
+    R.row("9. 交叉验证：每种方法（5 种 interleave、3 种 post）比在全部回合上挑 η 低", "不到 2 个点",
+          f"最多低 {mx[0]:.1f} 个点（{mx[1]}）；其余 " + "，".join(f"{lab} {v:.1f}" for v, lab in drops if lab != mx[1]),
+          mx[0] < 2)
+    same = [(k, rule(C[k]["g"], C[k]["w"]), rule(C[k]["gc"], C[k]["wc"])) for k in ("interleave", "两种放法")]
+    R.row("9. 交叉验证下 6、8 两条的判定", "不变",
+          "；".join(f"{'6' if k == 'interleave' else '8'}：全部回合上挑 {a}（{C[k]['g']:+.1f}，{C[k]['w']}/5），"
+                   f"交叉验证 {b}（{C[k]['gc']:+.1f}，{C[k]['wc']}/5）" for k, a, b in same),
+          all(a == b for _, a, b in same))
+    # 预测 10：一致性
+    pf_n = [(S(o, "pass_flips", 1.0), o[2]) for o in FAM["NCA interleave"]]
+    pf_d = [(S(o, "pass_flips", 1.0), olab(o)) for o in FAM["DP interleave"]]
+    a, b = max(pf_n), min(pf_d)
+    R.row("10. 一致性（interleave）：绕行侧改变", "NCA 每个 η 都不到任何一种 DP 任何 η 的 1/5（约 70%）",
+          f"NCA 最多 {a[0]:.3f}（η {a[1]:g}），DP 最少 {b[0]:.3f}（{b[1]}）", a[0] < 0.2 * b[0])
+    # 预测 11：对 η 的敏感度
+    rng = {}
+    for m in ("nca_warm", "dp_warm10_keep"):
+        v = [S((m, "interleave", e)) for e in ETA_I if e >= 0.15]
+        rng[m] = (max(v) - min(v), min(v), max(v))
+    R.row("11. interleave，η 0.15–1 之间成功率的最高减最低", "NCA ≤ 10 个点，保留 ε 的 DP 10 步 ≥ 15 个点（约 55%）",
+          "，".join(f"{VAR_I[m]} {r[0]:.1f}（{r[1]:.1f}–{r[2]:.1f}）" for m, r in rng.items()),
+          rng["nca_warm"][0] <= 10 and rng["dp_warm10_keep"][0] >= 15)
+    # 决定规则
+    text = {"interleave": {"强": "论文保留“四个随机圆上，推动用同样的方式带进下一步时，NCA 更能接住边生成边加的修正”，"
+                                 "主表里每种方法用自己最好的 η，扫描放附录",
+                           "弱": "方向成立但弱，照实写数字",
+                           "不成立": "不写 interleave 的说法，random4 上只剩每种方法最好的放法和一致性"},
+            "两种放法": {"强": "论文可以写“每种方法都调好 η、用自己最好的放法时，NCA 在四个随机圆上仍更高”",
+                     "弱": "方向成立但弱，照实写数字", "不成立": "不能写“用自己最好的放法时 NCA 仍更高”"}}
+    for k, lab in (("interleave", "预测 6 的比较（interleave）"), ("两种放法", "预测 8 的比较（每种方法最好的放法）")):
+        c = C[k]
+        a, b = rule(c["g"], c["w"]), rule(c["gc"], c["wc"])
+        final = min((a, b), key=lambda x: RULE_ORDER[x])
+        R.note(f"决定规则（跑之前定的），{lab}：全部回合上挑，NCA {c['g']:+.1f} 个点、{c['w']}/5 个种子 → {a}；"
+               f"交叉验证 {c['gc']:+.1f} 个点、{c['wc']}/5 → {b}。按弱的那个：{final} → {text[k][final]}。")
+    R.table = False
+    # 最好的 η 上的其他指标（不是预测）
+    R.L += ["", "每种方式在自己最好的 η 上（random4、margin 0.25 m；种子均值；拐折、跟踪只在成功回合上算；不是预测）：", "",
+            "| 方式 | 最好的 η | 成功率 | 碰撞 | 超时 | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | 绕行侧改变 |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    for m, g in [(m, "interleave") for m in VAR_I] + [(m, "post") for m in NAME]:
+        o, _ = pick(E, eta_opts([m], g))
+        R.L.append(f"| {olab(o).split('，')[0]}，{g} | {o[2]:g} | {S(o):.1f}% | {S(o, 'collision'):.1f}% | "
+                   f"{S(o, 'timeout'):.1f}% | {S(o, 'cmd_kink_x100', 1.0):.1f} | {S(o, 'exec_kink_x100', 1.0):.1f} | "
+                   f"{S(o, 'track_max'):.1f} | {S(o, 'pass_flips', 1.0):.3f} |")
+    to = [(S(o, "timeout"), olab(o)) for o in FAM["NCA 两种放法"] + FAM["DP 两种放法"]]
+    to = sorted([t for t in to if t[0] > 1], reverse=True)
+    R.L += ["", "超时 > 1% 的配置：" + ("，".join(f"{lab} {v:.1f}%" for v, lab in to) if to else "没有") + "。", ""]
+    # 交叉验证的细节、逐回合配对（不是预测）
+    R.L += ["NCA 对 DP 最好的配置（全部回合上挑 / 交叉验证；交叉验证两次挑中的配置写在后面；逐回合配对把种子混在一起，只作参考）：", "",
+            "| 比较 | NCA − DP（全部回合上挑） | 种子 | 交叉验证 | 种子 | 交叉验证挑中的：NCA / DP | NCA 成功、DP 失败 / 反过来 | p |",
+            "|---|---|---|---|---|---|---|---|"]
+    def picks_txt(ps):
+        labs = [olab(o) for o in ps]
+        return f"两次都是 {labs[0]}" if labs[0] == labs[1] else "、".join(labs)
+
+    for k, c in C.items():
+        ab, ba, p = paired_rows(sel(E, method=c["oa"][0], scene="random4", guide=c["oa"][1], eta=c["oa"][2]),
+                                sel(E, method=c["ob"][0], scene="random4", guide=c["ob"][1], eta=c["ob"][2]))
+        R.L.append(f"| {k} | {c['g']:+.1f} | {c['w']}/5 | {c['gc']:+.1f} | {c['wc']}/5 | "
+                   f"{picks_txt(c['pa'])} / {picks_txt(c['pb'])} | {ab} / {ba} | {p:.2g} |")
+    R.L.append("")
+    # 同一个 η 上，NCA 对这个 η 上最好的 DP（不是预测）
+    R.L += ["同一个 η 上，NCA 对这个 η 上平均成功率最高的 DP（成功率 %，种子均值；不是预测）：", "",
+            "| 放法 | η | NCA 再生 | DP（这个 η 上最好的） | NCA − DP | NCA 更高的种子 |", "|---|---|---|---|---|---|"]
+    for guide, etas, ms in (("interleave", ETA_I, [m for m in VAR_I if m != "nca_warm"]),
+                            ("post", ETA_P, [m for m in NAME if m != "nca_warm"])):
+        for e in etas:
+            dn = opt_success(E, ("nca_warm", guide, e))
+            bm = max(ms, key=lambda m: round(mean(opt_success(E, (m, guide, e))), 9))
+            dd = opt_success(E, (bm, guide, e))
+            g, w, n = seed_gap(dn, dd)
+            R.L.append(f"| {guide} | {e:g} | {100 * mean(dn):.1f} | {100 * mean(dd):.1f}（{olab((bm, guide, e)).split('，')[0]}） | "
+                       f"{g:+.1f} | {w}/{n} |")
+    o, db = pick(E, FAM["DP interleave"])
+    res = []
+    for e in ETA_I:
+        g, w, n = seed_gap(opt_success(E, ("nca_warm", "interleave", e)), db)
+        res.append(f"η {e:g} {g:+.1f}（{w}/{n}）")
+    R.L += ["", f"NCA 再生 interleave 每个 η 对 DP 所有 interleave 配置里最好的那个（{olab(o)}，{100 * mean(db):.1f}%）：" +
+            "，".join(res) + "。", ""]
+    # 最好的配置之间，路径和一致性的逐种子比较（不是预测）
+    R.L += ["NCA 最好的配置对 DP 最好的配置，路径和一致性（种子均值，NCA / DP；括号里是 NCA 更低的种子数；"
+            "拐折、跟踪只在成功回合上算，绕行侧改变是所有回合的均值；不是预测）：", "",
+            "| 比较 | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 |", "|---|---|---|---|---|---|"]
+    for k in ("interleave", "post"):
+        c, cells = C[k], []
+        for key, sc, f in (("cmd_kink_x100", 1.0, ".1f"), ("exec_kink_x100", 1.0, ".1f"), ("track_max", 100.0, ".1f"),
+                           ("rms_jerk", 1.0, ".1f"), ("pass_flips", 1.0, ".3f")):
+            da = by_seed(E, key, method=c["oa"][0], scene="random4", guide=c["oa"][1], eta=c["oa"][2])
+            db = by_seed(E, key, method=c["ob"][0], scene="random4", guide=c["ob"][1], eta=c["ob"][2])
+            w = sum(da[s] < db[s] for s in da if s in db)
+            cells.append(f"{sc * mean(da):{f}} / {sc * mean(db):{f}}（{w}/5）")
+        R.L.append(f"| {k}：{olab(c['oa'])} 对 {olab(c['ob'])} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    # 绕行侧改变随 η 的变化（预测 10 的细节，不是预测）
+    for guide, etas, ms in (("interleave", ETA_I, VAR_I), ("post", ETA_P, NAME)):
+        R.L += [f"绕行侧改变（每回合次数，所有回合的均值），{guide}（预测 10 的细节；η 小时 DP 很早就撞，回合短，次数会偏少）：", "",
+                "| 方式 | " + " | ".join(f"η {e:g}" for e in etas) + " |", "|---" * (len(etas) + 1) + "|"]
+        for m, lab in ms.items():
+            R.L.append(f"| {lab} | " + " | ".join(f"{S((m, guide, e), 'pass_flips', 1.0):.3f}" for e in etas) + " |")
+        R.L.append("")
+    # 按缝宽分组（不是预测）
+    gmin = random4_gaps()
+    if gmin is not None:
+        R.L += ["按圆和矩形之间最窄的缝分组的成功率（最好的配置；不是预测）：", "",
+                "| 配置 | " + " | ".join(f"缝 {b[0]}" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        seen = []
+        for c in C.values():
+            for o in (c["oa"], c["ob"]):
+                if o in seen:
+                    continue
+                seen.append(o)
+                hit = by_gap(sel(E, method=o[0], scene="random4", guide=o[1], eta=o[2]), gmin)
+                R.L.append(f"| {olab(o)} | " + " | ".join(f"{100 * a / k:.1f}%" if k else "–" for a, k in hit) + " |")
+        R.L.append("")
+    R.table = False
+
+
+# ----------------------------------------------------------------------------- 第 21.11 节：其余场景的 η 扫描
+
+OTHER = ("random2", "left", "big")
+ETA_SCENES = ("left", "big", "random2", "random4")     # 汇总表和图里的顺序：一个圆的在前
+N_CIRC = {"left": 1, "big": 1, "random2": 2, "random4": 4}
+KIND = {"interleave": "interleave", "post": "post", "两种放法": "最好的放法"}
+
+
+def load_eta(scene):
+    """η 扫描的结果：random4 在 s4_eta_m05（第 21.10 节），其余场景各一个 tag s5_eta_m05_<场景>（第 21.11 节）。"""
+    return load("s4_eta_m05" if scene == "random4" else f"s5_eta_m05_{scene}")
+
+
+def rule1(da, db):
+    """第 21.11 节 left、big 的决定规则：一方高 ≥ 1 个点、≥ 4/5 个种子 → 这一方略好；否则持平。da = NCA，db = DP。"""
+    g, w, _ = seed_gap(da, db)
+    g2, w2, _ = seed_gap(db, da)
+    return "NCA 略好" if g >= 1 and w >= 4 else ("DP 略好" if g2 >= 1 and w2 >= 4 else "持平")
+
+
+def seeds_txt(da, db):
+    """NCA 更高 / DP 更高的种子数（一样高的不算）。"""
+    return f"{seed_gap(da, db)[1]} / {seed_gap(db, da)[1]}"
+
+
+def eta_table(R, E, sc):
+    """一个场景的成功率总表（interleave 7 个 η、post 5 个 η）。"""
+    for guide, etas, ms in (("interleave", ETA_I, VAR_I), ("post", ETA_P, NAME)):
+        R.L += ["", f"成功率（%），{sc}，IR-SIM margin 0.25 m，{guide}（种子 0–4 的均值；粗体是这一行最好的，"
+                    "最后一栏的括号里是它 5 个种子的范围）：", "",
+                "| 方式 | " + " | ".join(f"η {e:g}" for e in etas) + " | 最好 |", "|---" * (len(etas) + 2) + "|"]
+        for m, lab in ms.items():
+            o, d = pick(E, eta_opts([m], guide), scene=sc)
+            cells = []
+            for e in etas:
+                v = 100 * mean(opt_success(E, (m, guide, e), scene=sc))
+                cells.append("–" if not np.isfinite(v) else (f"**{v:.1f}**" if o and abs(e - o[2]) < 1e-9 else f"{v:.1f}"))
+            best = (f"η {o[2]:g}：{100 * mean(d):.1f}（{100 * min(d.values()):.1f}–{100 * max(d.values()):.1f}）"
+                    if o else "–")
+            R.L.append(f"| {lab} | " + " | ".join(cells) + f" | {best} |")
+    R.L.append("")
+
+
+def eta_ties(E, o, scene):
+    """和选中的 o（同一种方式）平均成功率一样高的其他 η；pick 在打平时取排在前面的（小的 η）。"""
+    best = round(mean(opt_success(E, o, scene=scene)), 9)
+    return [e for e in (ETA_I if o[1] == "interleave" else ETA_P)
+            if e != o[2] and round(mean(opt_success(E, (o[0], o[1], e), scene=scene)), 9) == best]
+
+
+def tie_txt(E, o, scene):
+    t = eta_ties(E, o, scene)
+    return f"（和 η {'、'.join(f'{e:g}' for e in t)} 一样高，取小的）" if t else ""
+
+
+def check_eta_other(R):
+    """第 21.11 节：random2、left、big 上的 η 扫描（tag s5_eta_m05_<场景>），设置同第 21.10 节。预测是跑之前写的。"""
+    R.head("第 21.11 节：random2、left、big 上的 η 扫描（预测是跑之前写的）")
+    D = {sc: load_eta(sc) for sc in OTHER}
+    if not any(D.values()):
+        R.note("还没有结果。")
+        return
+    done = all(len(D[sc]) >= N_ETA for sc in OTHER)
+    ref = {job_key(r): r for tag in ("s1_main_m05", "s3_keep_m05") for r in load(tag)}
+    n = n_ep = bad = 0
+    for sc in OTHER:
+        for r in D[sc]:
+            o = ref.get(job_key(r))
+            if o is None:
+                continue
+            n += 1
+            skip = TIME_KEYS if "episodes" in o else TIME_KEYS | {"episodes"}     # s1_main_m05 在这三个场景没存逐回合结果
+            n_ep += "episodes" in o and "episodes" in r
+            bad += any(json.dumps(r.get(k), sort_keys=True) != json.dumps(o.get(k), sort_keys=True)
+                       for k in (set(r) | set(o)) - skip)
+    R.row("1. 核对：重跑的已有配置", "150 次评估全部逐项相同（耗时除外；和 `s3_keep_m05` 的 60 次连逐回合结果也比）",
+          f"{n} 次评估（{n_ep} 次比了逐回合结果），{bad} 次不同",
+          (n == 150 and n_ep == 60 and bad == 0) if done else ("未完" if bad == 0 else "错"))
+    R.L.append("")
+    R.table = False
+    for sc in OTHER:
+        if D[sc]:
+            eta_table(R, D[sc], sc)
+    if not done:
+        R.note("还没跑完：" + "，".join(f"{sc} {len(D[sc])}/{N_ETA}" for sc in OTHER) + " 次评估。")
+        return
+
+    def S(sc, o, key="success", scale=100.0):
+        return scale * mean(by_seed(D[sc], key, method=o[0], scene=sc, guide=o[1], eta=o[2]))
+
+    def best(sc, m, guide):
+        o, d = pick(D[sc], eta_opts([m], guide), scene=sc)
+        return o, 100 * mean(d)
+
+    def lab(m, g):
+        return VAR_I[m] if g == "interleave" else f"{NAME[m]} post"
+
+    ALL = [(m, "interleave") for m in VAR_I] + [(m, "post") for m in NAME]
+    # 预测 2：难度
+    lows = [(best(sc, m, g)[1], f"{sc} {lab(m, g)}") for sc in ("left", "big") for m, g in ALL]
+    lo = min(lows)
+    R.row("2. left、big：每种方法 interleave、post 各自最好的成功率", "都 ≥ 98%",
+          f"最低 {lo[0]:.1f}%（{lo[1]}）；其余都 ≥ {sorted(lows)[1][0]:.1f}%", lo[0] >= 98)
+    on, vn = best("random2", "nca_warm", "interleave")
+    od, dd = pick(D["random2"], FAM["DP interleave"], scene="random2")
+    vd = 100 * mean(dd)
+    R.row("2. random2，interleave：NCA 最好的；DP 所有配置里最好的", "97–99%；95.5–98%",
+          f"{vn:.1f}%（η {on[2]:g}）；{vd:.1f}%（{olab(od)}）", 97 <= vn <= 99 and 95.5 <= vd <= 98)
+    # 预测 3：η 的规律
+    v05 = [(S(sc, (m, "interleave", 0.05)), f"{sc} {VAR_I[m]}") for sc in OTHER for m in VAR_I]
+    hi = max(v05)
+    R.row("3. interleave η 0.05", "三个场景、每种方法都低于 90%", f"最高 {hi[0]:.1f}%（{hi[1]}）", hi[0] < 90)
+    o1, _ = best("random2", "nca_warm", "interleave")
+    o2, v2 = best("random2", "dp_warm10_keep", "interleave")
+    ok = [o1[2] in (0.15, 0.2), o2[2] in (0.15, 0.2)]
+    alt = [all(e in (0.15, 0.2) for e in eta_ties(D["random2"], o, "random2")) for o in (o1, o2)]
+    R.row("3. random2：NCA、DP 10 步保留 ε 最好的 interleave η", "都是 0.15 或 0.2",
+          f"NCA η {o1[2]:g}{tie_txt(D['random2'], o1, 'random2')}，"
+          f"DP 10 步保留 ε η {o2[2]:g}{tie_txt(D['random2'], o2, 'random2')}",
+          (True if all(alt) else "对，但打平的 η 不在 0.15、0.2 里，取它就错") if all(ok) else False)
+    v01 = S("random2", ("dp_warm10_keep", "interleave", 0.1))
+    R.row("3. random2：DP 10 步保留 ε 的 η 0.1 比它最好的 η", "低 ≥ 8 个点",
+          f"{v01:.1f}% 对 {v2:.1f}%（低 {v2 - v01:.1f}）", v2 - v01 >= 8)
+    pb = [(sc, m, best(sc, m, "post")[0]) for sc in OTHER for m in NAME]
+    okp = all(o[2] in (0.05, 0.1) for _, _, o in pb)
+    altp = all(e in (0.05, 0.1) for sc, _, o in pb for e in eta_ties(D[sc], o, sc))
+    R.row("3. post：每种方法最好的 η", "0.05 或 0.1，三个场景都是",
+          "；".join(f"{sc} " + "，".join(f"{NAME[m]} {o[2]:g}{tie_txt(D[sc], o, sc)}" for s2, m, o in pb if s2 == sc)
+                   for sc in OTHER),
+          (True if altp else "对，但打平的 η 不在 0.05、0.1 里，取它就错") if okp else False)
+    # 预测 4–7：NCA 对 DP
+    C = {sc: {k: compare(D[sc], f"NCA {k}", f"DP {k}", sc) for k in KIND} for sc in OTHER}
+
+    def res_txt(c):
+        return (f"{100 * mean(c['da']):.1f}（{olab(c['oa'])}）对 {100 * mean(c['db']):.1f}（{olab(c['ob'])}），"
+                f"NCA 高 {c['g']:+.1f} 个点，NCA 更高 / DP 更高的种子 {seeds_txt(c['da'], c['db'])}")
+
+    c = C["random2"]["interleave"]
+    R.row("4. random2，interleave：NCA 最好的对 DP 最好的", "NCA 高 −1 到 +3 个点（判定：强约 15%，弱约 45%，不成立约 40%）",
+          res_txt(c) + f" → {rule(c['g'], c['w'])}", -1 <= c["g"] <= 3)
+    c = C["random2"]["post"]
+    R.row("5. random2，post", "NCA 高 −1 到 +2 个点（不成立约 55%）", res_txt(c) + f" → {rule(c['g'], c['w'])}",
+          -1 <= c["g"] <= 2)
+    c, ci = C["random2"]["两种放法"], C["random2"]["interleave"]
+    R.row("6. random2，每种方法最好的放法", "NCA 高 0 到 +3 个点，判定和第 4 条一样",
+          res_txt(c) + f" → {rule(c['g'], c['w'])}（第 4 条 {rule(ci['g'], ci['w'])}）",
+          0 <= c["g"] <= 3 and rule(c["g"], c["w"]) == rule(ci["g"], ci["w"]))
+    R.row("7. left、big，interleave：DP 最好的比 NCA 最好的高", "0 到 2 个点，两个场景都是",
+          "；".join(f"{sc}：DP 高 {-C[sc]['interleave']['g']:+.1f} 个点（{res_txt(C[sc]['interleave'])}）"
+                   for sc in ("left", "big")),
+          all(0 <= -C[sc]["interleave"]["g"] <= 2 for sc in ("left", "big")))
+    sp = {sc: [best(sc, m, "post")[1] for m in NAME] for sc in ("left", "big")}
+    R.row("7. left、big，post：三种方法最好的成功率相差", "≤ 1 个点",
+          "；".join(f"{sc} {max(v) - min(v):.1f}（" + "，".join(f"{NAME[m]} {x:.1f}" for m, x in zip(NAME, v)) + "）"
+                   for sc, v in sp.items()), all(max(v) - min(v) <= 1 for v in sp.values()))
+    r1 = {sc: rule1(C[sc]["两种放法"]["da"], C[sc]["两种放法"]["db"]) for sc in ("left", "big")}
+    R.row("7. left、big，每种方法最好的放法", "NCA 和 DP 相差 ≤ 1 个点，两个场景都判“持平”（约 60%）",
+          "；".join(f"{sc} {res_txt(C[sc]['两种放法'])} → {r1[sc]}" for sc in r1),
+          all(abs(C[sc]["两种放法"]["g"]) <= 1 and r1[sc] == "持平" for sc in r1))
+    # 预测 8：交叉验证
+    drops = []
+    for sc in OTHER:
+        for m, g in ALL:
+            opts = eta_opts([m], g)
+            _, d = pick(D[sc], opts, scene=sc)
+            cvd, _ = cv_pick(D[sc], opts, sc)
+            v = 100 * (mean(d) - mean(cvd))
+            drops.append((0.0 if abs(v) < 0.05 else v, f"{sc} {lab(m, g)}"))
+    mx = max(drops)
+    R.row("8. 交叉验证：每种方法（3 个场景 × 8 种方式）比在全部回合上挑 η 低", "最多 1 个点（约 70%）",
+          f"最多低 {mx[0]:.1f} 个点（{mx[1]}）；24 个里中位数 {np.median([v for v, _ in drops]):.1f}", mx[0] <= 1)
+    same = [(f"random2 {KIND[k]}", rule(C["random2"][k]["g"], C["random2"][k]["w"]),
+             rule(C["random2"][k]["gc"], C["random2"][k]["wc"])) for k in ("interleave", "两种放法")]
+    same += [(f"{sc} 最好的放法", rule1(C[sc]["两种放法"]["da"], C[sc]["两种放法"]["db"]),
+              rule1(C[sc]["两种放法"]["ca"], C[sc]["两种放法"]["cb"])) for sc in ("left", "big")]
+    R.row("8. 交叉验证下第 4、6、7 条的判定", "不变",
+          "；".join(f"{x}：全部回合上挑 {a}，交叉验证 {b}" for x, a, b in same), all(a == b for _, a, b in same))
+    # 预测 9：一致性（各自最好的配置）
+    fl = {(sc, k): (S(sc, C[sc][k]["oa"], "pass_flips", 1.0), S(sc, C[sc][k]["ob"], "pass_flips", 1.0))
+          for sc in OTHER for k in ("interleave", "post")}
+
+    def ftxt(keys):
+        return "；".join(f"{sc} {k} NCA {fl[sc, k][0]:.3f} 对 DP {fl[sc, k][1]:.3f}" for sc, k in keys)
+
+    ks = [("random2", "interleave"), ("random2", "post")]
+    R.row("9. random2：interleave 和 post 下的绕行侧改变", "NCA 都不到 DP 的一半（约 70%）", ftxt(ks),
+          all(fl[x][0] < 0.5 * fl[x][1] for x in ks))
+    ks = [("left", "interleave"), ("big", "interleave")]
+    R.row("9. left、big，interleave", "NCA 不少于 DP 的一半（约 65%）", ftxt(ks), all(fl[x][0] >= 0.5 * fl[x][1] for x in ks))
+    ks = [("left", "post"), ("big", "post")]
+    R.row("9. left、big，post", "NCA 不到 DP 的一半（约 65%）", ftxt(ks), all(fl[x][0] < 0.5 * fl[x][1] for x in ks))
+
+    # 预测 10：路径（最好的 interleave 配置）
+    def seedcmp(sc, c, key):
+        da = by_seed(D[sc], key, method=c["oa"][0], scene=sc, guide=c["oa"][1], eta=c["oa"][2])
+        db = by_seed(D[sc], key, method=c["ob"][0], scene=sc, guide=c["ob"][1], eta=c["ob"][2])
+        return mean(da), mean(db), sum(db[s] < da[s] for s in da if s in db)          # 最后一个：DP 更低的种子数
+
+    rj = {sc: seedcmp(sc, C[sc]["interleave"], "rms_jerk") for sc in OTHER}
+    R.row("10. 最好的 interleave 配置：RMS 加加速度", "DP 更低，三个场景都 ≥ 4/5 个种子（约 75%）",
+          "；".join(f"{sc} NCA {a:.1f} 对 DP {b:.1f}（DP 更低 {w}/5）" for sc, (a, b, w) in rj.items()),
+          all(w >= 4 for _, _, w in rj.values()))
+    ek = {sc: seedcmp(sc, C[sc]["interleave"], "exec_kink_x100") for sc in ("left", "big")}
+    R.row("10. 同上：执行拐折，left、big", "DP 更低（约 60%）",
+          "；".join(f"{sc} NCA {a:.2f} 对 DP {b:.2f}（DP 更低 {w}/5）" for sc, (a, b, w) in ek.items()),
+          all(b < a for a, b, _ in ek.values()))
+    # 决定规则
+    text = {"强": "论文写回“两个及更多随机圆”（第 21.8 节的说法）",
+            "弱": "random2 上写“NCA 略高”并给数字，主结论仍是“四个随机圆”", "不成立": "random2 上写“持平”"}
+    for k in ("interleave", "两种放法"):
+        c = C["random2"][k]
+        a, b = rule(c["g"], c["w"]), rule(c["gc"], c["wc"])
+        final = min((a, b), key=lambda x: RULE_ORDER[x])
+        R.note(f"决定规则（跑之前定的），random2，{KIND[k]}：全部回合上挑，NCA {c['g']:+.1f} 个点、{c['w']}/5 个种子 → {a}；"
+               f"交叉验证 {c['gc']:+.1f} 个点、{c['wc']}/5 → {b}。按弱的那个：{final} → {text[final]}。")
+    for sc in ("left", "big"):
+        for k in ("interleave", "两种放法"):
+            c = C[sc][k]
+            a, b = rule1(c["da"], c["db"]), rule1(c["ca"], c["cb"])
+            final = a if a == b else "持平"
+            R.note(f"决定规则（跑之前定的），{sc}，{KIND[k]}：全部回合上挑，NCA {c['g']:+.1f} 个点（NCA 更高 / DP 更高的种子 "
+                   f"{seeds_txt(c['da'], c['db'])}）→ {a}；交叉验证 {c['gc']:+.1f} 个点（{seeds_txt(c['ca'], c['cb'])}）→ {b}。"
+                   f"按弱的那个：{final}。")
+    R.table = False
+    # 四个场景汇总（不是预测）
+    EE = dict(D, random4=load_eta("random4"))
+    CC = dict(C)
+    if len(EE["random4"]) >= N_ETA:
+        CC["random4"] = {k: compare(EE["random4"], f"NCA {k}", f"DP {k}", "random4") for k in KIND}
+    R.L += ["", "四个场景汇总：每种方法用自己最好的 η（margin 0.25 m、解析代价；NCA − DP 是种子均值之差；种子一栏是 NCA 更高 / "
+                "DP 更高的种子数，一样高的不算；交叉验证同第 21.10 节；逐回合配对把种子混在一起，只作参考；不是预测）：", "",
+            "| 场景 | 比较 | NCA 最好的 | DP 最好的 | NCA − DP | 种子 | 交叉验证 | 种子 | NCA 成功、DP 失败 / 反过来 |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    for sc in ETA_SCENES:
+        if sc not in CC:
+            continue
+        for k in KIND:
+            c, E = CC[sc][k], EE[sc]
+            ab, ba, _ = paired_rows(sel(E, method=c["oa"][0], scene=sc, guide=c["oa"][1], eta=c["oa"][2]),
+                                    sel(E, method=c["ob"][0], scene=sc, guide=c["ob"][1], eta=c["ob"][2]))
+            R.L.append(f"| {sc} | {KIND[k]} | {100 * mean(c['da']):.1f}（{olab(c['oa'])}） | "
+                       f"{100 * mean(c['db']):.1f}（{olab(c['ob'])}） | {c['g']:+.1f} | {seeds_txt(c['da'], c['db'])} | "
+                       f"{c['gc']:+.1f} | {seeds_txt(c['ca'], c['cb'])} | {ab} / {ba} |")
+    R.L.append("")
+    # 主表的建议：每种方法、每种放法在自己最好的 η 上（DP 的 interleave 在两种实现里挑）
+    R.L += ["主表的建议（成功率 %，种子均值；括号里是 η，DP 的 interleave 另外写挑中的实现；不是预测）：", "",
+            "| 场景 | NCA interleave | DP 3 步 interleave | DP 10 步 interleave | NCA post | DP 3 步 post | DP 10 步 post |",
+            "|---|---|---|---|---|---|---|"]
+    for sc in ETA_SCENES:
+        E = EE[sc]
+        if len(E) < N_ETA:
+            continue
+        cells = []
+        for ms in (["nca_warm"], ["dp_warm", "dp_warm_keep"], ["dp_warm10", "dp_warm10_keep"]):
+            o, d = pick(E, eta_opts(ms, "interleave"), scene=sc)
+            impl = "" if o[0] == "nca_warm" else ("，保留 ε" if o[0].endswith("_keep") else "，原来")
+            cells.append(f"{100 * mean(d):.1f}（{o[2]:g}{impl}）")
+        for m in NAME:
+            o, d = pick(E, eta_opts([m], "post"), scene=sc)
+            cells.append(f"{100 * mean(d):.1f}（{o[2]:g}）")
+        R.L.append(f"| {sc} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    # 每个场景：每种方式在自己最好的 η 上的其他指标（不是预测）
+    R.L += ["每种方式在自己最好的 η 上（margin 0.25 m；种子均值；拐折、跟踪只在成功回合上算；不是预测）：", "",
+            "| 场景 | 方式 | 最好的 η | 成功率 | 碰撞 | 超时 | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for sc in OTHER:
+        for m, g in ALL:
+            o, _ = best(sc, m, g)
+            R.L.append(f"| {sc} | {lab(m, g)} | {o[2]:g} | {S(sc, o):.1f}% | {S(sc, o, 'collision'):.1f}% | "
+                       f"{S(sc, o, 'timeout'):.1f}% | {S(sc, o, 'cmd_kink_x100', 1.0):.1f} | "
+                       f"{S(sc, o, 'exec_kink_x100', 1.0):.1f} | {S(sc, o, 'track_max'):.1f} | "
+                       f"{S(sc, o, 'rms_jerk', 1.0):.1f} | {S(sc, o, 'pass_flips', 1.0):.3f} |")
+    to = [(S(sc, o, "timeout"), f"{sc} {olab(o)}") for sc in OTHER for o in FAM["NCA 两种放法"] + FAM["DP 两种放法"]]
+    to = sorted([t for t in to if t[0] > 1], reverse=True)
+    R.L += ["", "超时 > 1% 的配置：" + ("，".join(f"{x} {v:.1f}%" for v, x in to) if to else "没有") + "。", ""]
+    # 最好的配置之间，路径和一致性（不是预测）
+    R.L += ["NCA 最好的配置对 DP 最好的配置，路径和一致性（种子均值，NCA / DP；括号里是 NCA 更低的种子数；"
+            "拐折、跟踪只在成功回合上算；不是预测）：", "",
+            "| 场景 | 比较 | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 |", "|---|---|---|---|---|---|---|"]
+    for sc in OTHER:
+        for k in ("interleave", "post"):
+            c, cells = C[sc][k], []
+            for key, scl, f in (("cmd_kink_x100", 1.0, ".1f"), ("exec_kink_x100", 1.0, ".1f"), ("track_max", 100.0, ".1f"),
+                                ("rms_jerk", 1.0, ".1f"), ("pass_flips", 1.0, ".3f")):
+                da = by_seed(D[sc], key, method=c["oa"][0], scene=sc, guide=c["oa"][1], eta=c["oa"][2])
+                db = by_seed(D[sc], key, method=c["ob"][0], scene=sc, guide=c["ob"][1], eta=c["ob"][2])
+                cells.append(f"{scl * mean(da):{f}} / {scl * mean(db):{f}}（{sum(da[s] < db[s] for s in da if s in db)}/5）")
+            R.L.append(f"| {sc} | {k}：{olab(c['oa'])} 对 {olab(c['ob'])} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    # 同一个 η 上，NCA 对这个 η 上最好的 DP（不是预测）
+    cols = sorted(set(ETA_I) | set(ETA_P))
+    R.L += ["同一个 η 上，NCA 减这个 η 上平均成功率最高的 DP（个点，种子均值；括号里是 NCA 更高 / DP 更高的种子数；不是预测）：", "",
+            "| 场景 | 放法 | " + " | ".join(f"η {e:g}" for e in cols) + " |", "|---|---|" + "---|" * len(cols)]
+    for sc in OTHER:
+        for guide, etas, ms in (("interleave", ETA_I, [m for m in VAR_I if m != "nca_warm"]),
+                                ("post", ETA_P, [m for m in NAME if m != "nca_warm"])):
+            cells = []
+            for e in cols:
+                if e not in etas:
+                    cells.append("")
+                    continue
+                dn = opt_success(D[sc], ("nca_warm", guide, e), scene=sc)
+                bm = max(ms, key=lambda m: round(mean(opt_success(D[sc], (m, guide, e), scene=sc)), 9))
+                dd = opt_success(D[sc], (bm, guide, e), scene=sc)
+                cells.append(f"{100 * (mean(dn) - mean(dd)):+.1f}（{seeds_txt(dn, dd)}）")
+            R.L.append(f"| {sc} | {guide} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    # 按缝宽分组（random2；不是预测）
+    gmin = scene_gaps("random2")
+    if gmin is not None:
+        # random2 生成时不限制圆离矩形多远，有的圆压在矩形上（缝 < 0），这些回合不在三组里
+        nneg = int(sum((np.asarray(g) < 0).sum() for g in gmin.values()))
+        ntot = int(sum(len(g) for g in gmin.values()))
+        R.L += [f"random2 按圆和矩形之间最窄的缝分组的成功率（最好的配置；圆压在矩形上（缝 < 0）的 {nneg} 个回合"
+                f"（{100 * nneg / ntot:.1f}%）不在三组里；不是预测）：", "",
+                "| 配置 | " + " | ".join(f"缝 {b[0]}（回合数）" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        seen = []
+        for c in C["random2"].values():
+            for o in (c["oa"], c["ob"]):
+                if o in seen:
+                    continue
+                seen.append(o)
+                hit = by_gap(sel(D["random2"], method=o[0], scene="random2", guide=o[1], eta=o[2]), gmin)
+                R.L.append(f"| {olab(o)} | " + " | ".join(f"{100 * a / k:.1f}%（{int(k)}）" if k else "–" for a, k in hit) + " |")
+        R.L.append("")
+    R.table = False
+
+
+def load_circles(scene):
+    """irsim_nav.py --stage scenes 存的各个种子的圆（策略坐标），先找 runs/ 再找 results/。"""
+    for d in ("runs", "results"):
+        p = os.path.join(HERE, d, "irsim", f"{scene}_circles.npz")
+        if os.path.exists(p):
+            return np.load(p)
+    return None
+
+
+def box_gaps(c):
+    """圆边到中央矩形的距离（m）。c：策略坐标 (..., K, 3)。"""
+    q = np.abs(c[..., :2] * 5) - np.array([1.1, 0.75])
+    return np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(-1), 0.0) - c[..., 2] * 5
+
+
+# ----------------------------------------------------------------------------- 第 21.12 节：修正能留多久，DP 热启动少加噪
+
+SCALE = 5.0                                    # 策略坐标 → 米（同 irsim_nav.py）
+N_ALIGN = 12                                   # 探针比较的对齐航点数（T_P − T_A）
+CFG50 = [("nca_warm", "interleave", 0.15), ("dp_warm_keep", "interleave", 0.15), ("dp_warm10_keep", "interleave", 0.15),
+         ("nca_warm", "post", 0.05), ("dp_warm", "post", 0.05), ("dp_warm10", "post", 0.05)]   # ① 的六种配置
+DP4 = [o for o in CFG50 if o[0] != "nca_warm"]                                                  # 预测 2、3、5 的四种
+WTS = (50, 35, 20)
+WT_I, WT_P = (0.05, 0.1, 0.15, 0.2, 0.3), (0.03, 0.05, 0.1)
+N_WT = (2 * len(WT_I) + 2 * len(WT_P)) * 5     # 每个 t 的 IR-SIM 评估：80 次
+TELE = [("none", 0.0), ("interleave", 0.3), ("post", 0.1)]
+SC4 = ("left", "random2", "big", "random4")
+PROBE_KEYS = {"probe", "probe_pairs", "probe_sel", "probe_r1", "probe_ratio_med", "probe_cos_med", "probe_d0_cm"}
+D0_BINS = [("1–5 cm", 1.0, 5.0), ("5–15 cm", 5.0, 15.0), ("15–30 cm", 15.0, 30.0), ("≥ 30 cm", 30.0, 1e9)]
+WT_CONF = ([(m, "interleave", e) for m in ("dp_warm_keep", "dp_warm10_keep") for e in WT_I] +
+           [(m, "post", e) for m in ("dp_warm", "dp_warm10") for e in WT_P])        # t = 20、35 跑过的 DP 配置
+
+
+def wt_opts(t):
+    """t = 20、35 时 DP 的配置，方法名后面带 @t（见 wt_rows）。"""
+    return [(f"{m}@t{t}", g, e) for m, g, e in WT_CONF]
+
+
+def wt_rows():
+    """t = 20、35 的 IR-SIM 结果（s6_wt20_m05、s6_wt35_m05），方法名加上 @t20、@t35，好和 t = 50 的 η 扫描放在一起挑。"""
+    return [dict(r, method=f"{r['method']}@t{t}") for t in (20, 35) for r in load(f"s6_wt{t}_m05")]
+
+
+def t_of(o):
+    """选项的 t：方法名不带 @t 的是 t = 50（第 21.10 节的 η 扫描）。"""
+    return int(o[0].partition("@t")[2] or 50)
+
+
+def tlab(o):
+    return olab((o[0].partition("@t")[0], o[1], o[2])) + f"，t = {t_of(o)}"
+
+
+def flips(rows, m, scenes=SC4):
+    """瞬移的计划翻转：scenes × 3 种引导（不引导、interleave 0.3、post 0.1）平均。返回 {种子: 次数 / 回合}。"""
+    d = {}
+    for sc in scenes:
+        for g, e in TELE:
+            for s, v in by_seed(rows, "plan_flips", method=m, scene=sc, guide=g, eta=e).items():
+                d.setdefault(s, []).append(v)
+    n = len(scenes) * len(TELE)
+    return {s: float(np.mean(v)) for s, v in d.items() if len(v) == n}
+
+
+def probe_summary(tag):
+    """--stage probe 存的逐对结果（runs/irsim/<tag>/probe/*.npz）汇总成每个（场景, 方法, 放法, η, 种子）一项：
+    对齐的 12 个航点上的 Σ⟨D1, D0⟩、Σ‖D0‖²（cj、nj，只算选中的对），以及按修正的大小（D0 的 RMS）分组的 Σ⟨D1, D0⟩、Σ‖D0‖²
+    和对数。写到 runs/irsim/<tag>/probe_summary.json；没有 npz 时读 runs/ 或 results/ 里已有的 probe_summary.json。"""
+    import glob
+    d = os.path.join(HERE, "runs", "irsim", tag)
+    files = sorted(glob.glob(os.path.join(d, "probe", "*.npz")))
+    if not files:
+        for root in ("runs", "results"):
+            p = os.path.join(HERE, root, "irsim", tag, "probe_summary.json")
+            if os.path.exists(p):
+                return json.load(open(p, encoding="utf-8"))
+        return []
+    out = []
+    for f in files:
+        scene, method, ge, cost, seed = os.path.basename(f)[:-4].split("__")
+        guide, eta = ge.rsplit("_", 1)
+        z = np.load("\\\\?\\" + os.path.abspath(f) if os.name == "nt" else f)   # Windows 上完整路径可能超过 260 个字符
+        n0, c = z["n0"].astype(np.float64), z["c"].astype(np.float64)
+        rms = np.sqrt(n0 / N_ALIGN) * SCALE * 100                     # 每对修正的 RMS（cm）
+        bins = [dict(bin=lab, n=int(((rms >= lo) & (rms < hi)).sum()), c=float(c[(rms >= lo) & (rms < hi)].sum()),
+                     n0=float(n0[(rms >= lo) & (rms < hi)].sum())) for lab, lo, hi in D0_BINS]
+        out.append(dict(scene=scene, method=method, guide=guide, eta=float(eta), cost=cost, seed=int(seed[4:]),
+                        cj=[float(x) for x in z["cj"]], nj=[float(x) for x in z["nj"]], bins=bins))
+    with open(os.path.join(d, "probe_summary.json"), "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False)
+    return out
+
+
+def check_retain(R):
+    """第 21.12 节：① 修正能留多久（--stage probe，tag s6_probe_m05：random4、left，t = 50），② DP 热启动少加噪
+    （--warm_t 20、35；瞬移 s6_wt20_teleport、s6_wt35_teleport，IR-SIM random4 s6_wt20_m05、s6_wt35_m05，后两个也开着探针）。
+    预测和决定规则是跑之前写的。"""
+    P = load("s6_probe_m05")
+    R.head("第 21.12 节：修正能留多久，DP 热启动少加噪（预测和决定规则是跑之前写的）")
+    if not P:
+        R.note("还没有结果。")
+        return
+    ref = {job_key(r): r for tag in ("s4_eta_m05", "s5_eta_m05_left") for r in load(tag)}
+    n = bad = 0
+    for r in P:
+        o = ref.get(job_key(r))
+        if o is not None:
+            n += 1
+            bad += any(json.dumps(r.get(k), sort_keys=True) != json.dumps(o.get(k), sort_keys=True)
+                       for k in (set(r) | set(o)) - TIME_KEYS - PROBE_KEYS)
+    R.row("核对：加了探针以后真实执行的一支", "和 `s4_eta_m05`（random4）、`s5_eta_m05_left`（left）逐项相同"
+          "（耗时和探针的字段除外，逐回合结果也比）", f"{n} 次评估，{bad} 次不同", n == 60 and bad == 0)
+    R.L.append("")
+    R.table = False
+
+    def pr(rows, o, sc="random4", key="probe_r1"):
+        return by_seed(rows, key, method=o[0], scene=sc, guide=o[1], eta=o[2])
+
+    def rng(d):
+        v = list(d.values())
+        return f"{np.mean(v):.2f}（{min(v):.2f}–{max(v):.2f}）" if v else "–"
+
+    R.L += ["", "① 修正留下的比例 r（t = 50，IR-SIM margin 0.25 m，每种方法用 random4 上最好的 η；种子 0–4 的均值，括号里是种子的范围。"
+            "逐对中位数 = 每对 ⟨D1, D0⟩ / ⟨D0, D0⟩ 的中位数，cos = D1 和 D0 夹角余弦的中位数，修正 = D0 的 RMS 的中位数，"
+            "都只算选中的对）：", "",
+            "| 场景 | 配置 | r | 逐对中位数 | cos | 修正（cm） | 选中的对 / 全部 | 成功率（%） |", "|---|---|---|---|---|---|---|---|"]
+    for sc in ("random4", "left"):
+        for o in CFG50:
+            if not pr(P, o, sc):
+                continue
+            R.L.append(f"| {sc} | {olab(o)} | {rng(pr(P, o, sc))} | {mean(pr(P, o, sc, 'probe_ratio_med')):.2f} | "
+                       f"{mean(pr(P, o, sc, 'probe_cos_med')):.2f} | {mean(pr(P, o, sc, 'probe_d0_cm')):.1f} | "
+                       f"{sum(pr(P, o, sc, 'probe_sel').values())} / {sum(pr(P, o, sc, 'probe_pairs').values())} | "
+                       f"{100 * mean(pr(P, o, sc, 'success')):.1f} |")
+    S = probe_summary("s6_probe_m05")
+    if S:
+        R.L += ["", "① r 按对齐的航点（第 k + 1 次规划的第 1–4、5–8、9–12 个航点）和按修正的大小（D0 的 RMS）分开算"
+                "（t = 50，random4，5 个种子合起来；括号里是对数）：", "",
+                "| 配置 | 航点 1–4 | 5–8 | 9–12 | " + " | ".join(f"修正 {b[0]}" for b in D0_BINS) + " |",
+                "|---" * (4 + len(D0_BINS)) + "|"]
+        for o in CFG50:
+            xs = [x for x in S if x["scene"] == "random4" and x["method"] == o[0] and x["guide"] == o[1]
+                  and abs(x["eta"] - o[2]) < 1e-9]
+            if not xs:
+                continue
+            cj, nj = np.sum([x["cj"] for x in xs], 0), np.sum([x["nj"] for x in xs], 0)
+            cells = [f"{cj[i:i + 4].sum() / nj[i:i + 4].sum():.2f}" for i in (0, 4, 8)]
+            for bi in range(len(D0_BINS)):
+                k = sum(x["bins"][bi]["n"] for x in xs)
+                cells.append(f"{sum(x['bins'][bi]['c'] for x in xs) / sum(x['bins'][bi]['n0'] for x in xs):.2f}（{k}）"
+                             if k else "–")
+            R.L.append(f"| {olab(o)} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    R.table = False
+    if len(P) < 60:
+        R.note(f"① 还没跑完：{len(P)}/60 次评估。")
+        return
+    ni, npo = pr(P, CFG50[0]), pr(P, CFG50[3])
+    R.row("1. NCA interleave 的 r（random4）", "0.5–0.85", rng(ni), 0.5 <= mean(ni) <= 0.85)
+    R.row("2. DP 的 r（两种步数 × 两种放法，random4）", "都在 0.15–0.5",
+          "；".join(f"{olab(o)} {mean(pr(P, o)):.2f}" for o in DP4), all(0.15 <= mean(pr(P, o)) <= 0.5 for o in DP4))
+    p3 = {}
+    for sc, p in (("random4", "约 75%"), ("left", "约 70%")):
+        a = pr(P, CFG50[0], sc)
+        ws = [wins(pr(P, o, sc), a) for o in DP4]
+        p3[sc] = all(w >= 4 for w, _ in ws)
+        R.row(f"3. NCA interleave 的 r 比每种 DP 都高（{sc}）", f"每种都是 ≥ 4/5 个种子更高（{p}）",
+              f"NCA {mean(a):.2f}；" + "；".join(f"{olab(o)} {mean(pr(P, o, sc)):.2f}（{w}/{k}）"
+                                                for o, (w, k) in zip(DP4, ws)), p3[sc])
+    g4, (w4, n4) = mean(ni) - mean(npo), wins(npo, ni)
+    R.row("4. NCA interleave 的 r 比 NCA post 高 ≥ 0.1", "均值高 ≥ 0.1、≥ 4/5 个种子更高（约 60%）",
+          f"{mean(ni):.2f} 对 {mean(npo):.2f}：{g4:+.2f}，{w4}/{n4} 个种子", g4 >= 0.1 and w4 >= 4)
+
+    W = {50: P, 35: load("s6_wt35_m05"), 20: load("s6_wt20_m05")}
+    T = {50: load("s1_teleport"), 35: load("s6_wt35_teleport"), 20: load("s6_wt20_teleport")}
+    E = load("s4_eta_m05")
+    miss = ([f"`s6_wt{t}_m05` {len(W[t])}/{N_WT}" for t in (35, 20) if len(W[t]) < N_WT] +
+            [f"`s6_wt{t}_teleport` {len(T[t])}/120" for t in (35, 20) if len(T[t]) < 120])
+    if miss:
+        R.note("② 还没跑完：" + "，".join(miss) + "。")
+        return
+    # 预测 5：DP 的 r 随 t
+    res, p5 = [], True
+    for o in DP4:
+        v = [mean(pr(W[t], o)) for t in WTS]
+        p5 &= v[0] < v[1] < v[2]
+        res.append(f"{olab(o)}：" + " → ".join(f"{x:.2f}" for x in v))
+    R.row("5. DP 的 r 随 t 变小而变大（t = 50 → 35 → 20），四种配置都这样", "约 85%", "；".join(res), p5)
+    v20 = [mean(pr(W[20], o)) for o in DP4]
+    R.row("5. t = 20 时 DP 的 r ≥ 0.6（四种配置都算）", "约 55%", "，".join(f"{x:.2f}" for x in v20),
+          all(x >= 0.6 for x in v20))
+    # 按航点分的 r 随 t（看过 t = 50 的结果后加的：差别集中在下一段要执行的航点 1–4）
+    SW = {t: probe_summary(tag) for t, tag in ((50, "s6_probe_m05"), (35, "s6_wt35_m05"), (20, "s6_wt20_m05"))}
+
+    def rj(t, o):
+        xs = [x for x in SW[t] if x["scene"] == "random4" and x["method"] == o[0] and x["guide"] == o[1]
+              and abs(x["eta"] - o[2]) < 1e-9]
+        if not xs:
+            return None
+        cj, nj = np.sum([x["cj"] for x in xs], 0), np.sum([x["nj"] for x in xs], 0)
+        near = [sum(x["cj"][:4]) / sum(x["nj"][:4]) for x in xs]
+        return [cj[i:i + 4].sum() / nj[i:i + 4].sum() for i in (0, 4, 8)], near
+
+    R.L += ["", "① r 按对齐的航点随 t 的变化（random4，5 个种子合起来；“航点 1–4”是下一段要执行的，括号里是种子的范围；"
+            "这张表是看过 t = 50 的结果后加的）：", "",
+            "| 配置 | t | 航点 1–4 | 5–8 | 9–12 |", "|---|---|---|---|---|"]
+    for o in [CFG50[0], CFG50[3]] + DP4:
+        for t in ((50,) if o[0] == "nca_warm" else WTS):
+            x = rj(t, o)
+            if x is None:
+                continue
+            (a, b, c), near = x
+            R.L.append(f"| {olab(o)} | {'–' if o[0] == 'nca_warm' else t} | {a:.2f}（{min(near):.2f}–{max(near):.2f}） | "
+                       f"{b:.2f} | {c:.2f} |")
+    R.L.append("")
+    R.table = False
+    # 瞬移：表和预测 6、7
+    R.L += ["", "② 瞬移（margin 0.15 m，配置同 `s1_teleport`；DP 是原来的实现）：成功率（%，不引导 / interleave 0.3 / post 0.1，"
+            "4 个场景平均）和计划翻转（次 / 回合，4 个场景 × 3 种引导平均；最后一栏只算 left、random2、big，"
+            "摘要里的约 30 倍是这样算的）：", "",
+            "| 方法 | t | 成功率 | 计划翻转 | 计划翻转（3 个场景） |", "|---|---|---|---|---|"]
+    for m, t in [("nca_warm", 50)] + [(m, t) for m in ("dp_warm", "dp_warm10") for t in WTS]:
+        sv_ = [100 * float(np.mean([mean(by_seed(T[t], "success", method=m, scene=sc, guide=g, eta=e)) for sc in SC4]))
+               for g, e in TELE]
+        R.L.append(f"| {NAME[m]} | {'–' if m == 'nca_warm' else t} | " + " / ".join(f"{x:.1f}" for x in sv_) +
+                   f" | {mean(flips(T[t], m)):.3f} | {mean(flips(T[t], m, SC4[:3])):.3f} |")
+    R.L.append("")
+    R.table = False
+    DPM = ("dp_warm", "dp_warm10")
+    fl = {(t, m): mean(flips(T[t], m)) for t in WTS for m in DPM}
+    R.row("6. 瞬移：t = 20 时 DP 的计划翻转不到 t = 50 时的一半（两种步数都是）", "约 75%",
+          "；".join(f"{NAME[m]} {fl[50, m]:.3f} → {fl[20, m]:.3f}（{fl[20, m] / fl[50, m]:.2f} 倍）" for m in DPM),
+          all(fl[20, m] < 0.5 * fl[50, m] for m in DPM))
+    R.row("6. t = 35 的翻转在 t = 20 和 50 之间", "约 80%", "；".join(f"{NAME[m]} {fl[35, m]:.3f}" for m in DPM),
+          all(min(fl[20, m], fl[50, m]) < fl[35, m] < max(fl[20, m], fl[50, m]) for m in DPM))
+    pv = {(t, m, sc): 100 * mean(by_seed(T[t], "success", method=m, scene=sc, guide="post", eta=0.1))
+          for t in (35, 20) for m in DPM for sc in SC4}
+    k = min(pv, key=pv.get)
+    R.row("7. 瞬移、post 0.1：t = 20、35 时 DP 两种步数在四个场景都 ≥ 98.5%", "约 60%",
+          f"最低 {pv[k]:.1f}%（{NAME[k[1]]}，t = {k[0]}，{k[2]}）", min(pv.values()) >= 98.5)
+
+    # IR-SIM random4：成功率表和预测 8–10
+    def sv(o, t, key="success"):
+        return by_seed(E if t == 50 else W[t], key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+
+    best = {t: max(WT_CONF, key=lambda o: round(mean(sv(o, t)), 9)) for t in WTS}
+    R.L += ["", "② IR-SIM，random4，margin 0.25 m：DP 的成功率（%，种子均值；括号里是探针量的 r；粗体是这个 t 上最好的）。"
+            "t = 50 的成功率来自 `s4_eta_m05`，r 只量了 interleave 0.15 和 post 0.05（`s6_probe_m05`）：", "",
+            "| 配置 | t = 50 | t = 35 | t = 20 |", "|---|---|---|---|"]
+    for o in WT_CONF:
+        cells = []
+        for t in WTS:
+            s_, r_ = 100 * mean(sv(o, t)), mean(pr(W[t], o))
+            c = f"{s_:.1f}" + (f"（{r_:.2f}）" if np.isfinite(r_) else "")
+            cells.append(f"**{c}**" if o == best[t] else c)
+        R.L.append(f"| {olab(o)} | " + " | ".join(cells) + " |")
+    for o in (CFG50[0], CFG50[3]):
+        R.L.append(f"| {olab(o)}（参照） | {100 * mean(sv(o, 50)):.1f}（{mean(pr(P, o)):.2f}） | – | – |")
+    R.L.append("")
+    R.table = False
+    EA = E + wt_rows()
+    o50, d50 = pick(EA, FAM["DP 两种放法"])
+    ol, dl = pick(EA, wt_opts(35) + wt_opts(20))
+    g8 = 100 * (mean(dl) - mean(d50))
+    R.row("8. DP 在 t = 20 或 35 上最好的成功率比 t = 50 上最好的高", "约 65%",
+          f"{100 * mean(dl):.1f}（{tlab(ol)}）对 {100 * mean(d50):.1f}（{tlab(o50)}）：{g8:+.1f} 个点", g8 > 0)
+    R.row("8. 高 ≥ 3 个点", "约 45%", f"{g8:+.1f}", g8 >= 3)
+    nf, df = FAM["NCA 两种放法"], FAM["DP 两种放法"] + wt_opts(35) + wt_opts(20)
+    (oa, da), (ob, db) = pick(EA, nf), pick(EA, df)
+    (ca, pa), (cb, pb) = cv_pick(EA, nf), cv_pick(EA, df)
+    g, w, n = seed_gap(da, db)
+    gc, wc, _ = seed_gap(ca, cb)
+    R.row("9. NCA 最好的仍比 DP 在所有 t 上最好的高 ≥ 3 个点、≥ 4/5 个种子，交叉验证也是", "约 70%",
+          f"NCA {100 * mean(da):.1f}（{olab(oa)}）对 DP {100 * mean(db):.1f}（{tlab(ob)}）：{g:+.1f} 个点，{w}/{n} 个种子；"
+          f"交叉验证 {gc:+.1f}，{wc}/{n}（DP 两半挑中 {tlab(pb[0])}；{tlab(pb[1])}）", g >= 3 and w >= 4 and gc >= 3 and wc >= 4)
+    di = FAM["DP interleave"] + [o for o in wt_opts(35) + wt_opts(20) if o[1] == "interleave"]
+    (oi, dai), (oj, dbi) = pick(EA, FAM["NCA interleave"]), pick(EA, di)
+    (cai, _), (cbi, pbi) = cv_pick(EA, FAM["NCA interleave"]), cv_pick(EA, di)
+    gi, wi, ni_ = seed_gap(dai, dbi)
+    gci, wci, _ = seed_gap(cai, cbi)
+    R.row("补充：只比 interleave（摘要里引用的那组，不是事先定的规则）", "NCA interleave 最好的对 DP interleave 在所有 t 上最好的",
+          f"NCA {100 * mean(dai):.1f}（{olab(oi)}）对 DP {100 * mean(dbi):.1f}（{tlab(oj)}）：{gi:+.1f} 个点，{wi}/{ni_} 个种子；"
+          f"交叉验证 {gci:+.1f}，{wci}/{ni_}（DP 两半挑中 {tlab(pbi[0])}；{tlab(pbi[1])}）",
+          f"全部回合上挑：{rule(gi, wi)}；交叉验证：{rule(gci, wci)}")
+    res, n_hi = [], 0
+    for lab, mi, mp in (("3 步", "dp_warm_keep", "dp_warm"), ("10 步", "dp_warm10_keep", "dp_warm10")):
+        o, d = pick(EA, [x for x in wt_opts(20) if x[0].partition("@t")[0] in (mi, mp)])
+        to = 100 * mean(by_seed(EA, "timeout", method=o[0], scene="random4", guide=o[1], eta=o[2]))
+        n_hi += to >= 2
+        res.append(f"DP {lab}：{tlab(o)}，成功 {100 * mean(d):.1f}%，超时 {to:.1f}%")
+    R.row("10. 少加噪的代价：t = 20 时 DP 各自最好的配置（两种步数）超时 ≥ 2%", "约 35%", "；".join(res),
+          ("发生了" if n_hi == 2 else "一种步数发生了" if n_hi == 1 else "没发生") + "（给的可能性约 35%）")
+    # NCA 最好的对 DP 在各个 t 上最好的配置：路径、一致性、按缝宽分组（不是预测）
+    cmp_ = [pick(EA, [o for o in (FAM[f"DP {k}"] if t == 50 else wt_opts(t)) if o[1] == k])[0]
+            for t in WTS for k in ("interleave", "post")]
+    keys = (("success", 100.0, ".1f"), ("cmd_kink_x100", 1.0, ".1f"), ("exec_kink_x100", 1.0, ".1f"),
+            ("track_max", 100.0, ".1f"), ("rms_jerk", 1.0, ".1f"), ("pass_flips", 1.0, ".3f"))
+    R.L += ["", f"NCA 最好的配置（{olab(oa)}）对 DP 在各个 t 上 interleave、post 各自最好的配置（种子均值；括号里是 NCA 更低的种子数，"
+            "成功率一栏是 NCA 更高的种子数；拐折、跟踪只在成功回合上算，绕行侧改变是所有回合的均值；不是预测）：", "",
+            "| DP 的配置 | 成功率（%） | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 |",
+            "|---|---|---|---|---|---|---|"]
+    for o in cmp_:
+        cells = []
+        for key, sc, f in keys:
+            dn = by_seed(EA, key, method=oa[0], scene="random4", guide=oa[1], eta=oa[2])
+            dd = by_seed(EA, key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+            w_ = sum((dn[s] > dd[s]) if key == "success" else (dn[s] < dd[s]) for s in dn if s in dd)
+            cells.append(f"{sc * mean(dd):{f}}（{w_}/5）")
+        R.L.append(f"| {tlab(o)} | " + " | ".join(cells) + " |")
+    R.L.append(f"| NCA（参照） | " + " | ".join(
+        f"{sc * mean(by_seed(EA, key, method=oa[0], scene='random4', guide=oa[1], eta=oa[2])):{f}}" for key, sc, f in keys) + " |")
+    gmin = random4_gaps()
+    if gmin is not None:
+        R.L += ["", "按圆和矩形之间最窄的缝分组的成功率（同上面的配置；括号里是回合数；不是预测）：", "",
+                "| 配置 | " + " | ".join(f"缝 {b[0]}" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        for o in [oa] + cmp_:
+            hit = by_gap(sel(EA, method=o[0], scene="random4", guide=o[1], eta=o[2]), gmin)
+            R.L.append(f"| {'NCA（参照）' if o == oa else tlab(o)} | " +
+                       " | ".join(f"{100 * a_ / k_:.1f}%（{int(k_)}）" if k_ else "–" for a_, k_ in hit) + " |")
+    R.L.append("")
+    R.table = False
+    # 决定规则
+    v1, v2 = rule(g, w), rule(gc, wc)
+    R.row("决定规则：摘要第三条里 random4 的那句", "NCA 最好的对 DP 在所有 t 上最好的（第 9 条）。强：说法不变，报告里加一句"
+          "热启动的加噪步数也调过；弱：照实写数字，写明差距缩小；不成立：改那句", f"全部回合上挑：{v1}；交叉验证：{v2}",
+          min(v1, v2, key=RULE_ORDER.get))
+    tb = t_of(ob)
+    nfl, nfl3 = mean(flips(T[50], "nca_warm")), mean(flips(T[50], "nca_warm", SC4[:3]))
+    txt = (f"DP 成功率最好的配置在 t = {tb}。NCA 的计划翻转 {nfl:.3f}（3 个场景 {nfl3:.3f}）；"
+           + "；".join(f"{NAME[m]} t = {t}：{fl[t, m]:.3f}，是 NCA 的 {fl[t, m] / nfl:.0f} 倍（3 个场景 "
+                       f"{mean(flips(T[t], m, SC4[:3])) / nfl3:.0f} 倍）" for m in DPM for t in sorted({50, tb}, reverse=True)))
+    if tb == 50:
+        v3 = "不变"
+    else:
+        v3 = ("照实改成新的倍数" if all(nfl < fl[tb, m] / 10 for m in DPM) else "写明 DP 热启动按 t = 50，或者不写倍数")
+    R.row("决定规则：摘要里的“约 30 倍”", "看 DP 成功率最好的那个 t 上 DP 的计划翻转", txt, v3)
+    nca_r = mean(ni)
+    caught = [(o, t) for o in WT_CONF for t in (35, 20) if mean(pr(W[t], o)) >= nca_r]
+    if not p3["random4"]:
+        v4 = "第 3 条（random4）不成立：“NCA 更能留住修正”这个机制说法不成立，摘要只写结果"
+    elif not p5:
+        v4 = "第 3 条成立、第 5 条不成立：规则没有写这种情况，见 NOTES"
+    elif min(g, gc) < 3:
+        v4 = ("第 3、5 条成立，t 变小后 DP 的成功率也追上了（差 < 3 个点）：修正留得住是主要原因"
+              "（t 同时改变了一致性和平滑度，见上表和 NOTES）")
+    elif caught:
+        bs = max(100 * mean(sv(o, t)) for o, t in caught)
+        v4 = (f"第 3、5 条成立；r 追上 NCA（≥ {nca_r:.2f}）的 DP 配置有 {len(caught)} 个，其中成功率最高 {bs:.1f}%，"
+              + ("仍低 ≥ 3 个点：留得住不是全部原因" if 100 * mean(da) - bs >= 3 else "差不到 3 个点"))
+    else:
+        v4 = (f"第 3、5 条成立，但 t = 20 时 DP 的 r 也没追上 NCA（≥ {nca_r:.2f}），成功率仍低 ≥ 3 个点："
+              "规则里的两种情况都不完全对应，见 NOTES")
+    R.row("决定规则：机制", "见 NOTES 第 21.12 节", v4, "–")
+
+
+# ----------------------------------------------------------------------------- 第 21.13 节：DP 热启动加噪到 t = 10
+
+WTS4 = (50, 35, 20, 10)
+SIGN = {"DP 更好": -2, "DP 略好": -1, "持平": 0, "弱": 1, "强": 2}
+
+
+def wt_rows4():
+    """t = 35、20、10 的 IR-SIM 结果，方法名带 @t（同 wt_rows），好和 t = 50 的 η 扫描放在一起挑。"""
+    return [dict(r, method=f"{r['method']}@t{t}") for t in (35, 20, 10) for r in load(f"s6_wt{t}_m05")]
+
+
+def rule2(g, w_nca, w_dp):
+    """第 21.13 节的决定规则（g = NCA − DP，个点）：NCA ≥ 4/5 个种子更高 → 强（≥ 3 个点）或弱；
+    DP ≥ 4/5 个种子更高 → DP 更好（≥ 3 个点）或 DP 略好；否则持平。"""
+    if w_nca >= 4:
+        return "强" if g >= 3 else "弱"
+    if w_dp >= 4:
+        return "DP 更好" if -g >= 3 else "DP 略好"
+    return "持平"
+
+
+def weaker(a, b):
+    """两个判定里弱的那个：离持平近的；方向相反时算持平。"""
+    x, y = SIGN[a], SIGN[b]
+    if x * y < 0:
+        return "持平"
+    return a if abs(x) <= abs(y) else b
+
+
+def r_near(S, o, scene="random4"):
+    """探针汇总 S 里，配置 o 在对齐的航点 1–4（下一段要执行的）上的 r：5 个种子合起来算，另给逐种子的值。"""
+    xs = [x for x in S if x["scene"] == scene and x["method"] == o[0] and x["guide"] == o[1]
+          and abs(x["eta"] - o[2]) < 1e-9]
+    if not xs:
+        return float("nan"), {}
+    return (sum(sum(x["cj"][:4]) for x in xs) / sum(sum(x["nj"][:4]) for x in xs),
+            {x["seed"]: sum(x["cj"][:4]) / sum(x["nj"][:4]) for x in xs})
+
+
+def base(o):
+    """去掉方法名里的 @t。"""
+    return o[0].partition("@t")[0], o[1], o[2]
+
+
+def check_t10(R):
+    """第 21.13 节：DP 热启动加噪到 t = 10（--warm_t 10；瞬移 s6_wt10_teleport，IR-SIM random4 s6_wt10_m05，后者开着探针）。
+    预测和决定规则是跑之前写的；DP 最好的配置在 t = 50、35、20、10 里挑。"""
+    R.head("第 21.13 节：DP 热启动加噪到 t = 10（预测和决定规则是跑之前写的）")
+    W10, T10 = load("s6_wt10_m05"), load("s6_wt10_teleport")
+    if len(W10) < N_WT or len(T10) < 120:
+        R.note(f"还没跑完：`s6_wt10_m05` {len(W10)}/{N_WT}，`s6_wt10_teleport` {len(T10)}/120。")
+        return
+    P, E = load("s6_probe_m05"), load("s4_eta_m05")
+    W = {50: P, 35: load("s6_wt35_m05"), 20: load("s6_wt20_m05"), 10: W10}
+    T = {50: load("s1_teleport"), 35: load("s6_wt35_teleport"), 20: load("s6_wt20_teleport"), 10: T10}
+    EA = E + wt_rows4()
+    bad = sum(r.get("warm_t") != 10 for r in W10 + T10)
+    R.row("核对：t = 10 的结果", f"IR-SIM {N_WT} 次、瞬移 120 次评估，每一项都记着 warm_t = 10",
+          f"{len(W10)} 次、{len(T10)} 次；warm_t 不是 10 的 {bad} 项", bad == 0)
+    R.L.append("")
+    R.table = False
+
+    def pr(rows, o, key="probe_r1"):
+        return by_seed(rows, key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+
+    def sv(o, t, key="success"):
+        return by_seed(E if t == 50 else W[t], key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+
+    DPM = ("dp_warm", "dp_warm10")
+    # 瞬移的表
+    R.L += ["", "瞬移（margin 0.15 m，配置同 `s1_teleport`；DP 是原来的实现）：成功率（%，不引导 / interleave 0.3 / post 0.1，"
+            "4 个场景平均）和计划翻转（次 / 回合，4 个场景 × 3 种引导平均；最后一栏只算 left、random2、big，摘要里的倍数这样算）：", "",
+            "| 方法 | t | 成功率 | 计划翻转 | 计划翻转（3 个场景） |", "|---|---|---|---|---|"]
+    for m, t in [("nca_warm", 50)] + [(m, t) for m in DPM for t in WTS4]:
+        sv_ = [100 * float(np.mean([mean(by_seed(T[t], "success", method=m, scene=sc, guide=g, eta=e)) for sc in SC4]))
+               for g, e in TELE]
+        R.L.append(f"| {NAME[m]} | {'–' if m == 'nca_warm' else t} | " + " / ".join(f"{x:.1f}" for x in sv_) +
+                   f" | {mean(flips(T[t], m)):.3f} | {mean(flips(T[t], m, SC4[:3])):.3f} |")
+    # IR-SIM 的成功率表
+    best = {t: max(WT_CONF, key=lambda o: round(mean(sv(o, t)), 9)) for t in WTS4}
+    R.L += ["", "IR-SIM，random4，margin 0.25 m：DP 的成功率（%，种子均值；括号里是探针量的 r；粗体是这个 t 上最好的）。"
+            "t = 50 的成功率来自 `s4_eta_m05`，r 只量了 interleave 0.15 和 post 0.05（`s6_probe_m05`）：", "",
+            "| 配置 | t = 50 | t = 35 | t = 20 | t = 10 |", "|---|---|---|---|---|"]
+    for o in WT_CONF:
+        cells = []
+        for t in WTS4:
+            s_, r_ = 100 * mean(sv(o, t)), mean(pr(W[t], o))
+            c = f"{s_:.1f}" + (f"（{r_:.2f}）" if np.isfinite(r_) else "")
+            cells.append(f"**{c}**" if o == best[t] else c)
+        R.L.append(f"| {olab(o)} | " + " | ".join(cells) + " |")
+    for o in (CFG50[0], CFG50[3]):
+        R.L.append(f"| {olab(o)}（参照） | {100 * mean(sv(o, 50)):.1f}（{mean(pr(P, o)):.2f}） | – | – | – |")
+    # r 按对齐的航点
+    SW = {t: probe_summary(tag) for t, tag in ((50, "s6_probe_m05"), (35, "s6_wt35_m05"), (20, "s6_wt20_m05"),
+                                               (10, "s6_wt10_m05"))}
+
+    def rj(t, o):
+        xs = [x for x in SW[t] if x["scene"] == "random4" and x["method"] == o[0] and x["guide"] == o[1]
+              and abs(x["eta"] - o[2]) < 1e-9]
+        if not xs:
+            return None
+        cj, nj = np.sum([x["cj"] for x in xs], 0), np.sum([x["nj"] for x in xs], 0)
+        return [cj[i:i + 4].sum() / nj[i:i + 4].sum() for i in (0, 4, 8)], r_near(SW[t], o)[1]
+
+    o10, d10 = pick(EA, wt_opts(10))
+    o20, d20 = pick(EA, wt_opts(20))
+    extra = [base(o) for o in (o10, o20) if base(o) not in DP4]
+    R.L += ["", "r 按对齐的航点随 t 的变化（random4，5 个种子合起来；“航点 1–4”是下一段要执行的，括号里是种子的范围；"
+            "除了第 21.12 节的四种 DP 配置，也列了 t = 20、10 上成功率最好的配置）：", "",
+            "| 配置 | t | 航点 1–4 | 5–8 | 9–12 |", "|---|---|---|---|---|"]
+    for o in [CFG50[0], CFG50[3]] + DP4 + list(dict.fromkeys(extra)):
+        for t in ((50,) if o[0] == "nca_warm" else WTS4):
+            x = rj(t, o)
+            if x is None:
+                continue
+            (a, b, c), near = x
+            nv = list(near.values())
+            R.L.append(f"| {olab(o)} | {'–' if o[0] == 'nca_warm' else t} | {a:.2f}（{min(nv):.2f}–{max(nv):.2f}） | "
+                       f"{b:.2f} | {c:.2f} |")
+    R.L.append("")
+    R.table = False
+    # 预测 1
+    v10, v20 = 100 * mean(d10), 100 * mean(d20)
+    R.row("1. DP 在 t = 10 上最好的成功率", "84–92%", f"{v10:.1f}（{tlab(o10)}）", 84 <= v10 <= 92)
+    R.row("1. 比 t = 20 上最好的高", "约 65%", f"{v10:.1f} 对 {v20:.1f}（{tlab(o20)}）：{v10 - v20:+.1f} 个点", v10 > v20)
+    R.row("1. t = 10 上最好的是保留 ε 的 DP 10 步 interleave、η 0.1 或 0.15", "约 60%", tlab(o10),
+          base(o10)[:2] == ("dp_warm10_keep", "interleave") and any(abs(o10[2] - e) < 1e-9 for e in (0.1, 0.15)))
+    # 预测 2（摘要第三条里 random4 的那句，判法同决定规则）
+    nf = FAM["NCA 两种放法"]
+    df = FAM["DP 两种放法"] + wt_opts(35) + wt_opts(20) + wt_opts(10)
+    (oa, da), (ob, db) = pick(EA, nf), pick(EA, df)
+    (ca, pa), (cb, pb) = cv_pick(EA, nf), cv_pick(EA, df)
+    g, w, n = seed_gap(da, db)
+    wd = seed_gap(db, da)[1]
+    gc, wc, _ = seed_gap(ca, cb)
+    wdc = seed_gap(cb, ca)[1]
+    v1, v2 = rule2(g, w, wd), rule2(gc, wc, wdc)
+    vA = weaker(v1, v2)
+    R.row("2. NCA 最好的对 DP 在所有 t 上最好的", "NCA ≥ 4/5 个种子更高（弱）约 45%，持平约 35%，DP ≥ 4/5 个种子更高约 20%",
+          f"NCA {100 * mean(da):.1f}（{olab(oa)}）对 DP {100 * mean(db):.1f}（{tlab(ob)}）：{g:+.1f} 个点，"
+          f"NCA 更高 {w}/{n}、DP 更高 {wd}/{n}（逐种子 " + "、".join(f"{100 * (da[s] - db[s]):+.1f}" for s in sorted(da)) +
+          f"）；交叉验证 {gc:+.1f}，NCA 更高 {wc}/{n}、DP 更高 {wdc}/{n}（DP 两半挑中 {tlab(pb[0])}；{tlab(pb[1])}）",
+          f"{vA}（全部回合上挑：{v1}；交叉验证：{v2}）")
+    di = FAM["DP interleave"] + [o for o in wt_opts(35) + wt_opts(20) + wt_opts(10) if o[1] == "interleave"]
+    (oi, dai), (oj, dbi) = pick(EA, FAM["NCA interleave"]), pick(EA, di)
+    (cai, _), (cbi, pbi) = cv_pick(EA, FAM["NCA interleave"]), cv_pick(EA, di)
+    gi, wi, ni_ = seed_gap(dai, dbi)
+    gci, wci, _ = seed_gap(cai, cbi)
+    wdi, wdci = seed_gap(dbi, dai)[1], seed_gap(cbi, cai)[1]
+    R.row("补充：只比 interleave（摘要里引用的那组，不是事先定的规则）", "NCA interleave 最好的对 DP interleave 在所有 t 上最好的",
+          f"NCA {100 * mean(dai):.1f}（{olab(oi)}）对 DP {100 * mean(dbi):.1f}（{tlab(oj)}）：{gi:+.1f} 个点，"
+          f"NCA 更高 {wi}/{ni_}、DP 更高 {wdi}/{ni_}；交叉验证 {gci:+.1f}，NCA 更高 {wci}/{ni_}、DP 更高 {wdci}/{ni_}"
+          f"（DP 两半挑中 {tlab(pbi[0])}；{tlab(pbi[1])}）",
+          f"全部回合上挑：{rule2(gi, wi, wdi)}；交叉验证：{rule2(gci, wci, wdci)}")
+    # 预测 3：r
+    res, p3 = [], True
+    for o in DP4:
+        a_, b_ = mean(pr(W[20], o)), mean(pr(W[10], o))
+        p3 &= b_ > a_
+        res.append(f"{olab(o)} {a_:.2f} → {b_:.2f}")
+    R.row("3. 四种 DP 配置的 r：t = 10 时都比 t = 20 高", "约 85%", "；".join(res), p3)
+    ok_ = ("dp_warm10_keep", "interleave", 0.15)
+    rk = mean(pr(W[10], ok_))
+    R.row("3. DP 10 步保留 ε interleave η 0.15 的 r ≥ 0.45", "约 60%", f"{rk:.2f}（t = 20 时 {mean(pr(W[20], ok_)):.2f}）",
+          rk >= 0.45)
+    nca_near, kn = r_near(SW[50], CFG50[0])[0], r_near(SW[10], ok_)[0]
+    R.row("3. 同上，航点 1–4 上 ≥ NCA", "约 50%", f"{kn:.2f} 对 NCA {nca_near:.2f}（t = 20 时 {r_near(SW[20], ok_)[0]:.2f}）",
+          kn >= nca_near)
+    # 预测 4、5：瞬移
+    fl = {(t, m): mean(flips(T[t], m)) for t in WTS4 for m in DPM}
+    R.row("4. 瞬移：t = 10 时两种步数的计划翻转都比 t = 20 少", "约 90%",
+          "；".join(f"{NAME[m]} {fl[20, m]:.3f} → {fl[10, m]:.3f}" for m in DPM), all(fl[10, m] < fl[20, m] for m in DPM))
+    R.row("4. 都在 0.004–0.02", "约 70%", "，".join(f"{fl[10, m]:.3f}" for m in DPM),
+          all(0.004 <= fl[10, m] <= 0.02 for m in DPM))
+    fn = flips(T[50], "nca_warm")
+    wf = {m: wins(fn, flips(T[10], m)) for m in DPM}
+    R.row("4. NCA 仍比两种步数都少、各 ≥ 4/5 个种子", "约 35%",
+          f"NCA {mean(fn):.3f}（逐种子 " + "、".join(f"{fn[s]:.3f}" for s in sorted(fn)) + "）；" +
+          "；".join(f"{NAME[m]} {fl[10, m]:.3f}（逐种子 " + "、".join(f"{v:.3f}" for _, v in sorted(flips(T[10], m).items())) +
+                   f"，NCA 更少 {wf[m][0]}/{wf[m][1]}）" for m in DPM),
+          all(wf[m][0] >= 4 for m in DPM))
+    pv = {(m, sc): 100 * mean(by_seed(T[10], "success", method=m, scene=sc, guide="post", eta=0.1)) for m in DPM for sc in SC4}
+    k = min(pv, key=pv.get)
+    R.row("5. 瞬移、post 0.1：t = 10 时两种步数在四个场景都 ≥ 98.5%", "约 70%", f"最低 {pv[k]:.1f}%（{NAME[k[0]]}，{k[1]}）",
+          min(pv.values()) >= 98.5)
+    # 预测 6：超时
+    res, n_hi = [], 0
+    for lab, mi, mp in (("3 步", "dp_warm_keep", "dp_warm"), ("10 步", "dp_warm10_keep", "dp_warm10")):
+        o, d = pick(EA, [x for x in wt_opts(10) if base(x)[0] in (mi, mp)])
+        to = 100 * mean(by_seed(EA, "timeout", method=o[0], scene="random4", guide=o[1], eta=o[2]))
+        n_hi += to >= 2
+        res.append(f"DP {lab}：{tlab(o)}，成功 {100 * mean(d):.1f}%，超时 {to:.1f}%")
+    tmax = max((100 * mean(by_seed(W10, "timeout", method=o[0], scene="random4", guide=o[1], eta=o[2])), o) for o in WT_CONF)
+    res.append(f"t = 10 的 16 个配置里超时最多 {tmax[0]:.1f}%（{olab(tmax[1])}）")
+    R.row("6. 少加噪的代价：t = 10 时 DP 两种步数各自最好的配置里有一个超时 ≥ 2%", "约 25%", "；".join(res),
+          ("发生了" if n_hi else "没发生") + "（给的可能性约 25%）")
+
+    # 预测 7–9：DP 在 t = 10 上最好的配置对 NCA 最好的配置
+    def two(key, o):
+        return (by_seed(EA, key, method=oa[0], scene="random4", guide=oa[1], eta=oa[2]),
+                by_seed(EA, key, method=o[0], scene="random4", guide=o[1], eta=o[2]))
+
+    res, ok7 = [], True
+    for key, lab, sc in (("cmd_kink_x100", "航点拐折", 1.0), ("exec_kink_x100", "执行拐折", 1.0),
+                         ("track_max", "最大跟踪误差（cm）", 100.0)):
+        dn, dd = two(key, o10)
+        w_ = sum(dd[s] < dn[s] for s in dn if s in dd)
+        ok7 &= w_ >= 4
+        res.append(f"{lab} {sc * mean(dd):.1f} 对 NCA {sc * mean(dn):.1f}（DP 更低 {w_}/5）")
+    R.row("7. 路径：DP 在 t = 10 上最好的配置，航点拐折、执行拐折、最大跟踪误差都比 NCA 低，各 ≥ 4/5 个种子", "约 75%",
+          "；".join(res), ok7)
+    dn, dd = two("pass_flips", o10)
+    w8 = sum(dn[s] < dd[s] for s in dn if s in dd)
+    R.row("8. 一致性：IR-SIM 的绕行侧改变 NCA 仍更少，≥ 4/5 个种子", "约 75%",
+          f"NCA {mean(dn):.3f} 对 DP {mean(dd):.3f}（NCA 更少 {w8}/5）", w8 >= 4)
+    gmin = random4_gaps()
+    if gmin is not None:
+        hn = by_gap(sel(EA, method=oa[0], scene="random4", guide=oa[1], eta=oa[2]), gmin)[0]
+        hd = by_gap(sel(EA, method=o10[0], scene="random4", guide=o10[1], eta=o10[2]), gmin)[0]
+        R.row("9. 最窄的缝（< 0.3 m）：DP 在 t = 10 上最好的配置仍低于 NCA", "约 55%",
+              f"DP {100 * hd[0] / hd[1]:.1f}% 对 NCA {100 * hn[0] / hn[1]:.1f}%（{int(hn[1])} 个回合）",
+              hd[0] / hd[1] < hn[0] / hn[1])
+    # NCA 最好的对 DP 在 t = 20、10 上 interleave、post 各自最好的配置（不是预测）
+    cmp_ = [pick(EA, [o for o in wt_opts(t) if o[1] == kk])[0] for t in (20, 10) for kk in ("interleave", "post")]
+    keys = (("success", 100.0, ".1f"), ("cmd_kink_x100", 1.0, ".1f"), ("exec_kink_x100", 1.0, ".1f"),
+            ("track_max", 100.0, ".1f"), ("rms_jerk", 1.0, ".1f"), ("pass_flips", 1.0, ".3f"), ("timeout", 100.0, ".1f"))
+    R.L += ["", f"NCA 最好的配置（{olab(oa)}）对 DP 在 t = 20、10 上 interleave、post 各自最好的配置（种子均值；括号里是 NCA 更低的"
+            "种子数，成功率一栏是 NCA 更高的种子数；拐折、跟踪只在成功回合上算，绕行侧改变和超时是所有回合的均值；不是预测）：", "",
+            "| DP 的配置 | 成功率（%） | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 | 超时（%） |",
+            "|---|---|---|---|---|---|---|---|"]
+    for o in cmp_:
+        cells = []
+        for key, sc, f in keys:
+            dn, dd = two(key, o)
+            w_ = sum((dn[s] > dd[s]) if key == "success" else (dn[s] < dd[s]) for s in dn if s in dd)
+            cells.append(f"{sc * mean(dd):{f}}（{w_}/5）")
+        R.L.append(f"| {tlab(o)} | " + " | ".join(cells) + " |")
+    R.L.append("| NCA（参照） | " + " | ".join(f"{sc * mean(two(key, oa)[0]):{f}}" for key, sc, f in keys) + " |")
+    if gmin is not None:
+        R.L += ["", "按圆和矩形之间最窄的缝分组的成功率（同上面的配置；括号里是回合数；不是预测）：", "",
+                "| 配置 | " + " | ".join(f"缝 {b[0]}" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        for o in [oa] + cmp_:
+            hit = by_gap(sel(EA, method=o[0], scene="random4", guide=o[1], eta=o[2]), gmin)
+            R.L.append(f"| {'NCA（参照）' if o == oa else tlab(o)} | " +
+                       " | ".join(f"{100 * a_ / k_:.1f}%（{int(k_)}）" if k_ else "–" for a_, k_ in hit) + " |")
+    R.L.append("")
+    R.table = False
+    # 决定规则
+    tb = t_of(ob)
+    act = {"强": "写法不变", "弱": "写法不变" + ("；DP 最好的 t 是 10，把加噪到第 20 步和那里的数字换成 t = 10 的" if tb == 10 else ""),
+           "持平": f"摘要改成 DP 少加噪到 t = {tb} 以后和 NCA 持平，给数字",
+           "DP 略好": "摘要第三条改写：random4 上 NCA 更高只在 DP 按 t = 50 加噪时成立，DP 少加噪以后反过来（DP 略好）",
+           "DP 更好": "摘要第三条改写：random4 上 NCA 更高只在 DP 按 t = 50 加噪时成立，DP 少加噪以后反过来（DP 更好）"}
+    R.row("决定规则：摘要第三条里 random4 的那句", "NCA 最好的对 DP 在所有 t 上最好的（第 2 条）",
+          f"全部回合上挑：{v1}；交叉验证：{v2}；DP 最好的在 t = {tb}", f"{vA}：{act[vA]}")
+    nfl, nfl3 = mean(flips(T[50], "nca_warm")), mean(flips(T[50], "nca_warm", SC4[:3]))
+    txt = (f"DP 成功率最好的配置在 t = {tb}。NCA {nfl:.3f}（3 个场景 {nfl3:.3f}）；" +
+           "；".join(f"{NAME[m]} {mean(flips(T[tb], m)):.3f}（3 个场景 {mean(flips(T[tb], m, SC4[:3])):.3f}，"
+                    f"是 NCA 的 {mean(flips(T[tb], m, SC4[:3])) / nfl3:.1f} 倍）" for m in DPM))
+    if tb == 20:
+        vB = "不变（约 5 倍）"
+    elif tb == 10:
+        vB = ("写 t = 10 时的倍数" if all(wf[m][0] >= 4 for m in DPM) else
+              "删掉少加噪以后的倍数，照实写这时两者的计划翻转差不多（或 DP 更少）")
+    else:
+        vB = "最好的 t 是 50 或 35：规则没写这种情况"
+    R.row("决定规则：计划翻转的倍数", "在 DP 成功率最好的那个 t 上看（t = 10 时要 NCA 比两种步数都少、各 ≥ 4/5 个种子）", txt, vB)
+    near10 = r_near(SW[10], base(o10))[0]
+    _, wN, _ = seed_gap(da, d10)
+    hi = wN >= 4
+    if near10 >= nca_near:
+        vM = "留得住不是全部原因" if hi else "支持“修正留得住是主要原因”（仍和一致性、平滑度混在一起）"
+    else:
+        vM = "和第 21.12 节的读法一致，没有新证据" if hi else "下一段航点上留得住不是必要的，第 21.12 节“留得住是主要原因”的读法要收回"
+    R.row("决定规则：机制", "DP 在 t = 10 上最好的配置：航点 1–4 的 r 对 NCA，成功率对 NCA（NCA ≥ 4/5 个种子更高才算更高）",
+          f"{tlab(o10)}：航点 1–4 的 r {near10:.2f} 对 NCA {nca_near:.2f}；成功率 {100 * mean(d10):.1f} 对 {100 * mean(da):.1f}，"
+          f"NCA 更高 {wN}/5", vM)
+
+
+WTS5 = (50, 35, 20, 10, 5)
+
+
+def wt_rows5():
+    """t = 35、20、10、5 的 IR-SIM 结果，方法名带 @t（同 wt_rows），好和 t = 50 的 η 扫描放在一起挑。"""
+    return [dict(r, method=f"{r['method']}@t{t}") for t in (35, 20, 10, 5) for r in load(f"s6_wt{t}_m05")]
+
+
+def check_t5(R):
+    """第 21.14 节：DP 热启动加噪到 t = 5（--warm_t 5；瞬移 s6_wt5_teleport，IR-SIM random4 s6_wt5_m05，后者开着探针）。
+    预测和决定规则是跑之前写的；DP 最好的配置在 t = 50、35、20、10、5 里挑。"""
+    R.head("第 21.14 节：DP 热启动加噪到 t = 5（预测和决定规则是跑之前写的）")
+    W5, T5 = load("s6_wt5_m05"), load("s6_wt5_teleport")
+    if len(W5) < N_WT or len(T5) < 120:
+        R.note(f"还没跑完：`s6_wt5_m05` {len(W5)}/{N_WT}，`s6_wt5_teleport` {len(T5)}/120。")
+        return
+    P, E = load("s6_probe_m05"), load("s4_eta_m05")
+    W = {50: P, 35: load("s6_wt35_m05"), 20: load("s6_wt20_m05"), 10: load("s6_wt10_m05"), 5: W5}
+    T = {50: load("s1_teleport"), 35: load("s6_wt35_teleport"), 20: load("s6_wt20_teleport"),
+         10: load("s6_wt10_teleport"), 5: T5}
+    EA = E + wt_rows5()
+    bad = sum(r.get("warm_t") != 5 for r in W5 + T5)
+    R.row("核对：t = 5 的结果", f"IR-SIM {N_WT} 次、瞬移 120 次评估，每一项都记着 warm_t = 5",
+          f"{len(W5)} 次、{len(T5)} 次；warm_t 不是 5 的 {bad} 项", bad == 0)
+    R.L.append("")
+    R.table = False
+
+    def pr(rows, o, key="probe_r1"):
+        return by_seed(rows, key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+
+    def sv(o, t, key="success"):
+        return by_seed(E if t == 50 else W[t], key, method=o[0], scene="random4", guide=o[1], eta=o[2])
+
+    DPM = ("dp_warm", "dp_warm10")
+    # 瞬移的表
+    R.L += ["", "瞬移（margin 0.15 m，配置同 `s1_teleport`；DP 是原来的实现，t = 5 时 DP 10 步的 interleave 只有 6 次推动起作用）："
+            "成功率（%，不引导 / interleave 0.3 / post 0.1，4 个场景平均）和计划翻转（次 / 回合，4 个场景 × 3 种引导平均；"
+            "最后一栏只算 left、random2、big，摘要里的倍数这样算）：", "",
+            "| 方法 | t | 成功率 | 计划翻转 | 计划翻转（3 个场景） |", "|---|---|---|---|---|"]
+    for m, t in [("nca_warm", 50)] + [(m, t) for m in DPM for t in WTS5]:
+        sv_ = [100 * float(np.mean([mean(by_seed(T[t], "success", method=m, scene=sc, guide=g, eta=e)) for sc in SC4]))
+               for g, e in TELE]
+        R.L.append(f"| {NAME[m]} | {'–' if m == 'nca_warm' else t} | " + " / ".join(f"{x:.1f}" for x in sv_) +
+                   f" | {mean(flips(T[t], m)):.3f} | {mean(flips(T[t], m, SC4[:3])):.3f} |")
+    # IR-SIM 的成功率表
+    best = {t: max(WT_CONF, key=lambda o: round(mean(sv(o, t)), 9)) for t in WTS5}
+    R.L += ["", "IR-SIM，random4，margin 0.25 m：DP 的成功率（%，种子均值；括号里是探针量的 r；粗体是这个 t 上最好的）。"
+            "t = 50 的成功率来自 `s4_eta_m05`，r 只量了 interleave 0.15 和 post 0.05（`s6_probe_m05`）：", "",
+            "| 配置 | t = 50 | t = 35 | t = 20 | t = 10 | t = 5 |", "|---|---|---|---|---|---|"]
+    for o in WT_CONF:
+        cells = []
+        for t in WTS5:
+            s_, r_ = 100 * mean(sv(o, t)), mean(pr(W[t], o))
+            c = f"{s_:.1f}" + (f"（{r_:.2f}）" if np.isfinite(r_) else "")
+            cells.append(f"**{c}**" if o == best[t] else c)
+        R.L.append(f"| {olab(o)} | " + " | ".join(cells) + " |")
+    for o in (CFG50[0], CFG50[3]):
+        R.L.append(f"| {olab(o)}（参照） | {100 * mean(sv(o, 50)):.1f}（{mean(pr(P, o)):.2f}） | – | – | – | – |")
+    # r 按对齐的航点（t = 10、5）
+    SW = {t: probe_summary(tag) for t, tag in ((50, "s6_probe_m05"), (35, "s6_wt35_m05"), (20, "s6_wt20_m05"),
+                                               (10, "s6_wt10_m05"), (5, "s6_wt5_m05"))}
+
+    def rj(t, o):
+        xs = [x for x in SW[t] if x["scene"] == "random4" and x["method"] == o[0] and x["guide"] == o[1]
+              and abs(x["eta"] - o[2]) < 1e-9]
+        if not xs:
+            return None
+        cj, nj = np.sum([x["cj"] for x in xs], 0), np.sum([x["nj"] for x in xs], 0)
+        return [cj[i:i + 4].sum() / nj[i:i + 4].sum() for i in (0, 4, 8)], r_near(SW[t], o)[1]
+
+    o5, d5 = pick(EA, wt_opts(5))
+    o10, d10 = pick(EA, wt_opts(10))
+    extra = [base(o) for o in (o5, o10) if base(o) not in DP4]
+    R.L += ["", "r 按对齐的航点（random4，5 个种子合起来；“航点 1–4”是下一段要执行的，括号里是种子的范围；t = 50–10 见第 21.13 节，"
+            "这里只列 t = 10、5；除了第 21.12 节的四种 DP 配置，也列了 t = 10、5 上成功率最好的配置）：", "",
+            "| 配置 | t | 航点 1–4 | 5–8 | 9–12 |", "|---|---|---|---|---|"]
+    for o in [CFG50[0], CFG50[3]] + DP4 + list(dict.fromkeys(extra)):
+        for t in ((50,) if o[0] == "nca_warm" else (10, 5)):
+            x = rj(t, o)
+            if x is None:
+                continue
+            (a, b, c), near = x
+            nv = list(near.values())
+            R.L.append(f"| {olab(o)} | {'–' if o[0] == 'nca_warm' else t} | {a:.2f}（{min(nv):.2f}–{max(nv):.2f}） | "
+                       f"{b:.2f} | {c:.2f} |")
+    R.L.append("")
+    R.table = False
+    # 预测 1
+    v5, v10 = 100 * mean(d5), 100 * mean(d10)
+    R.row("1. DP 在 t = 5 上最好的成功率在 85–93%", "约 70%", f"{v5:.1f}（{tlab(o5)}）", 85 <= v5 <= 93)
+    R.row("1. 比 t = 10 上最好的高", "约 45%", f"{v5:.1f} 对 {v10:.1f}（{tlab(o10)}）：{v5 - v10:+.1f} 个点", v5 > v10)
+    R.row("1. t = 5 上最好的仍是保留 ε 的 interleave（3 步或 10 步）、η ≤ 0.15", "约 70%", tlab(o5),
+          base(o5)[0] in ("dp_warm_keep", "dp_warm10_keep") and base(o5)[1] == "interleave" and o5[2] <= 0.15 + 1e-9)
+    # 预测 2（摘要第三条里 random4 的那句，判法同决定规则）
+    nf = FAM["NCA 两种放法"]
+    df = FAM["DP 两种放法"] + wt_opts(35) + wt_opts(20) + wt_opts(10) + wt_opts(5)
+    (oa, da), (ob, db) = pick(EA, nf), pick(EA, df)
+    (ca, pa), (cb, pb) = cv_pick(EA, nf), cv_pick(EA, df)
+    g, w, n = seed_gap(da, db)
+    wd = seed_gap(db, da)[1]
+    gc, wc, _ = seed_gap(ca, cb)
+    wdc = seed_gap(cb, ca)[1]
+    v1, v2 = rule2(g, w, wd), rule2(gc, wc, wdc)
+    vA = weaker(v1, v2)
+    R.row("2. NCA 最好的对 DP 在所有 t 上最好的",
+          "持平约 70%，DP ≥ 4/5 个种子更高约 27%（其中“DP 更好”约 7%），NCA ≥ 4/5 个种子更高约 3%",
+          f"NCA {100 * mean(da):.1f}（{olab(oa)}）对 DP {100 * mean(db):.1f}（{tlab(ob)}）：{g:+.1f} 个点，"
+          f"NCA 更高 {w}/{n}、DP 更高 {wd}/{n}（逐种子 " + "、".join(f"{100 * (da[s] - db[s]):+.1f}" for s in sorted(da)) +
+          f"）；交叉验证 {gc:+.1f}，NCA 更高 {wc}/{n}、DP 更高 {wdc}/{n}（DP 两半挑中 {tlab(pb[0])}；{tlab(pb[1])}）",
+          f"{vA}（全部回合上挑：{v1}；交叉验证：{v2}）")
+    di = FAM["DP interleave"] + [o for o in wt_opts(35) + wt_opts(20) + wt_opts(10) + wt_opts(5) if o[1] == "interleave"]
+    (oi, dai), (oj, dbi) = pick(EA, FAM["NCA interleave"]), pick(EA, di)
+    (cai, _), (cbi, pbi) = cv_pick(EA, FAM["NCA interleave"]), cv_pick(EA, di)
+    gi, wi, ni_ = seed_gap(dai, dbi)
+    gci, wci, _ = seed_gap(cai, cbi)
+    wdi, wdci = seed_gap(dbi, dai)[1], seed_gap(cbi, cai)[1]
+    R.row("补充：只比 interleave（摘要里引用的那组，不是事先定的规则）", "NCA interleave 最好的对 DP interleave 在所有 t 上最好的",
+          f"NCA {100 * mean(dai):.1f}（{olab(oi)}）对 DP {100 * mean(dbi):.1f}（{tlab(oj)}）：{gi:+.1f} 个点，"
+          f"NCA 更高 {wi}/{ni_}、DP 更高 {wdi}/{ni_}；交叉验证 {gci:+.1f}，NCA 更高 {wci}/{ni_}、DP 更高 {wdci}/{ni_}"
+          f"（DP 两半挑中 {tlab(pbi[0])}；{tlab(pbi[1])}）",
+          f"全部回合上挑：{rule2(gi, wi, wdi)}；交叉验证：{rule2(gci, wci, wdci)}")
+    # 预测 3：r
+    res, p3 = [], True
+    for o in DP4:
+        a_, b_ = mean(pr(W[10], o)), mean(pr(W[5], o))
+        p3 &= b_ > a_
+        res.append(f"{olab(o)} {a_:.2f} → {b_:.2f}")
+    R.row("3. 四种 DP 配置的 r：t = 5 时都比 t = 10 高", "约 85%", "；".join(res), p3)
+    ok_ = ("dp_warm10_keep", "interleave", 0.15)
+    rk = mean(pr(W[5], ok_))
+    R.row("3. DP 10 步保留 ε interleave η 0.15 的 r ≥ 0.65", "约 55%", f"{rk:.2f}（t = 10 时 {mean(pr(W[10], ok_)):.2f}）",
+          rk >= 0.65)
+    nca_near, kn = r_near(SW[50], CFG50[0])[0], r_near(SW[5], ok_)[0]
+    R.row("3. 同上，航点 1–4 上 ≥ 0.38", "约 55%",
+          f"{kn:.2f}（t = 10 时 {r_near(SW[10], ok_)[0]:.2f}；NCA {nca_near:.2f}）", kn >= 0.38)
+    # 预测 4、5：瞬移
+    fl = {(t, m): mean(flips(T[t], m)) for t in WTS5 for m in DPM}
+    fn = flips(T[50], "nca_warm")
+    R.row("4. 瞬移：t = 5 时两种步数的计划翻转都比 t = 10 少", "约 85%",
+          "；".join(f"{NAME[m]} {fl[10, m]:.4f} → {fl[5, m]:.4f}" for m in DPM), all(fl[5, m] < fl[10, m] for m in DPM))
+    R.row("4. 都在 0.002–0.012", "约 65%", "，".join(f"{fl[5, m]:.4f}" for m in DPM),
+          all(0.002 <= fl[5, m] <= 0.012 for m in DPM))
+    R.row("4. 两种步数的均值都不高于 NCA", "约 55%", f"NCA {mean(fn):.4f}；" + "；".join(f"{NAME[m]} {fl[5, m]:.4f}" for m in DPM),
+          all(fl[5, m] <= mean(fn) for m in DPM))
+    wf = {m: wins(fn, flips(T[5], m)) for m in DPM}
+    R.row("4. NCA 仍比两种步数都少、各 ≥ 4/5 个种子", "约 15%",
+          f"NCA {mean(fn):.3f}（逐种子 " + "、".join(f"{fn[s]:.3f}" for s in sorted(fn)) + "）；" +
+          "；".join(f"{NAME[m]} {fl[5, m]:.3f}（逐种子 " + "、".join(f"{v:.3f}" for _, v in sorted(flips(T[5], m).items())) +
+                   f"，NCA 更少 {wf[m][0]}/{wf[m][1]}）" for m in DPM),
+          # 给的可能性不到一半，照第 6 条的写法记发生没发生
+          ("发生了" if all(wf[m][0] >= 4 for m in DPM) else "没发生") + "（给的可能性约 15%）")
+    pv = {(m, sc): 100 * mean(by_seed(T[5], "success", method=m, scene=sc, guide="post", eta=0.1)) for m in DPM for sc in SC4}
+    k = min(pv, key=pv.get)
+    R.row("5. 瞬移、post 0.1：t = 5 时两种步数在四个场景都 ≥ 98.5%", "约 60%", f"最低 {pv[k]:.1f}%（{NAME[k[0]]}，{k[1]}）",
+          min(pv.values()) >= 98.5)
+    i10, i5 = (100 * mean(by_seed(T[t], "success", method="dp_warm10", scene="random4", guide="interleave", eta=0.3))
+               for t in (10, 5))
+    R.row("5. 瞬移：DP 10 步 interleave 0.3 在 random4 上比 t = 10 时低", "约 65%", f"{i10:.1f}% → {i5:.1f}%", i5 < i10)
+    # 预测 6：超时
+    res, n_hi = [], 0
+    for lab, mi, mp in (("3 步", "dp_warm_keep", "dp_warm"), ("10 步", "dp_warm10_keep", "dp_warm10")):
+        o, d = pick(EA, [x for x in wt_opts(5) if base(x)[0] in (mi, mp)])
+        to = 100 * mean(by_seed(EA, "timeout", method=o[0], scene="random4", guide=o[1], eta=o[2]))
+        n_hi += to >= 2
+        res.append(f"DP {lab}：{tlab(o)}，成功 {100 * mean(d):.1f}%，超时 {to:.1f}%")
+    tmax = max((100 * mean(by_seed(W5, "timeout", method=o[0], scene="random4", guide=o[1], eta=o[2])), o) for o in WT_CONF)
+    res.append(f"t = 5 的 16 个配置里超时最多 {tmax[0]:.1f}%（{olab(tmax[1])}）")
+    R.row("6. 少加噪的代价：t = 5 时 DP 两种步数各自最好的配置里有一个超时 ≥ 2%", "约 30%", "；".join(res),
+          ("发生了" if n_hi else "没发生") + "（给的可能性约 30%）")
+
+    # 预测 7–9：DP 在 t = 5 上最好的配置对 NCA 最好的配置
+    def two(key, o):
+        return (by_seed(EA, key, method=oa[0], scene="random4", guide=oa[1], eta=oa[2]),
+                by_seed(EA, key, method=o[0], scene="random4", guide=o[1], eta=o[2]))
+
+    res, ok7 = [], True
+    for key, lab, sc in (("cmd_kink_x100", "航点拐折", 1.0), ("exec_kink_x100", "执行拐折", 1.0),
+                         ("track_max", "最大跟踪误差（cm）", 100.0)):
+        dn, dd = two(key, o5)
+        w_ = sum(dd[s] < dn[s] for s in dn if s in dd)
+        ok7 &= w_ >= 4
+        res.append(f"{lab} {sc * mean(dd):.1f} 对 NCA {sc * mean(dn):.1f}（DP 更低 {w_}/5）")
+    R.row("7. 路径：DP 在 t = 5 上最好的配置，航点拐折、执行拐折、最大跟踪误差都比 NCA 低，各 ≥ 4/5 个种子", "约 80%",
+          "；".join(res), ok7)
+    dn, dd = two("pass_flips", o5)
+    w8 = sum(dd[s] < dn[s] for s in dn if s in dd)
+    R.row("8. 一致性：IR-SIM 的绕行侧改变 DP 比 NCA 少，≥ 4/5 个种子", "约 45%",
+          f"NCA {mean(dn):.3f} 对 DP {mean(dd):.3f}（DP 更少 {w8}/5）", w8 >= 4)
+    gmin = random4_gaps()
+    if gmin is not None:
+        hn = by_gap(sel(EA, method=oa[0], scene="random4", guide=oa[1], eta=oa[2]), gmin)[0]
+        hd = by_gap(sel(EA, method=o5[0], scene="random4", guide=o5[1], eta=o5[2]), gmin)[0]
+        R.row("9. 最窄的缝（< 0.3 m）：DP 在 t = 5 上最好的配置不低于 NCA", "约 55%",
+              f"DP {100 * hd[0] / hd[1]:.1f}% 对 NCA {100 * hn[0] / hn[1]:.1f}%（{int(hn[1])} 个回合）",
+              hd[0] / hd[1] >= hn[0] / hn[1])
+    # NCA 最好的对 DP 在 t = 10、5 上 interleave、post 各自最好的配置（不是预测）
+    cmp_ = [pick(EA, [o for o in wt_opts(t) if o[1] == kk])[0] for t in (10, 5) for kk in ("interleave", "post")]
+    keys = (("success", 100.0, ".1f"), ("cmd_kink_x100", 1.0, ".1f"), ("exec_kink_x100", 1.0, ".1f"),
+            ("track_max", 100.0, ".1f"), ("rms_jerk", 1.0, ".1f"), ("pass_flips", 1.0, ".3f"), ("timeout", 100.0, ".1f"))
+    R.L += ["", f"NCA 最好的配置（{olab(oa)}）对 DP 在 t = 10、5 上 interleave、post 各自最好的配置（种子均值；括号里是 NCA 更低的"
+            "种子数，成功率一栏是 NCA 更高的种子数；拐折、跟踪只在成功回合上算，绕行侧改变和超时是所有回合的均值；不是预测）：", "",
+            "| DP 的配置 | 成功率（%） | 航点拐折 | 执行拐折 | 最大跟踪误差（cm） | RMS 加加速度 | 绕行侧改变 | 超时（%） |",
+            "|---|---|---|---|---|---|---|---|"]
+    for o in cmp_:
+        cells = []
+        for key, sc, f in keys:
+            dn, dd = two(key, o)
+            w_ = sum((dn[s] > dd[s]) if key == "success" else (dn[s] < dd[s]) for s in dn if s in dd)
+            cells.append(f"{sc * mean(dd):{f}}（{w_}/5）")
+        R.L.append(f"| {tlab(o)} | " + " | ".join(cells) + " |")
+    R.L.append("| NCA（参照） | " + " | ".join(f"{sc * mean(two(key, oa)[0]):{f}}" for key, sc, f in keys) + " |")
+    if gmin is not None:
+        R.L += ["", "按圆和矩形之间最窄的缝分组的成功率（同上面的配置；括号里是回合数；不是预测）：", "",
+                "| 配置 | " + " | ".join(f"缝 {b[0]}" for b in GAP_BINS) + " |", "|---|---|---|---|"]
+        for o in [oa] + cmp_:
+            hit = by_gap(sel(EA, method=o[0], scene="random4", guide=o[1], eta=o[2]), gmin)
+            R.L.append(f"| {'NCA（参照）' if o == oa else tlab(o)} | " +
+                       " | ".join(f"{100 * a_ / k_:.1f}%（{int(k_)}）" if k_ else "–" for a_, k_ in hit) + " |")
+    R.L.append("")
+    R.table = False
+    # 决定规则
+    tb = t_of(ob)
+    act = {"强": "写法不变（规则没想到这种情况）", "弱": "写 NCA 略高，给数字",
+           "持平": ("摘要里把加噪到第 10 步和那里的数字换成 t = 5 的" if tb == 5 else f"摘要不变（DP 最好的仍在 t = {tb}）"),
+           "DP 略好": f"摘要第三条改写：random4 上 NCA 更高只在 DP 按默认加噪到一半时成立，DP 少加噪到 t = {tb} 以后 DP 略好，给数字",
+           "DP 更好": f"摘要第三条改写：random4 上 NCA 更高只在 DP 按默认加噪到一半时成立，DP 少加噪到 t = {tb} 以后 DP 更好，给数字"}
+    R.row("决定规则：摘要第三条里 random4 的那句", "NCA 最好的对 DP 在所有 t 上最好的（第 2 条）",
+          f"全部回合上挑：{v1}；交叉验证：{v2}；DP 最好的在 t = {tb}", f"{vA}：{act[vA]}")
+    nfl, nfl3 = mean(flips(T[50], "nca_warm")), mean(flips(T[50], "nca_warm", SC4[:3]))
+    txt = (f"DP 成功率最好的配置在 t = {tb}。NCA {nfl:.4f}（3 个场景 {nfl3:.4f}）；" +
+           "；".join(f"{NAME[m]} {mean(flips(T[tb], m)):.4f}（3 个场景 {mean(flips(T[tb], m, SC4[:3])):.4f}，"
+                    f"是 NCA 的 {mean(flips(T[tb], m, SC4[:3])) / nfl3:.2f} 倍）" for m in DPM))
+    if tb == 10:
+        vB = "不变（约 1.7 倍）"
+    elif tb == 5:
+        vB = ("写 t = 5 时的倍数" if all(wf[m][0] >= 4 for m in DPM) else
+              "删掉少加噪以后的倍数，照实写这时 DP 的计划翻转和 NCA 一样少（或更少）")
+    else:
+        vB = f"最好的 t 是 {tb}：规则没写这种情况"
+    R.row("决定规则：计划翻转的倍数", "在 DP 成功率最好的那个 t 上看（t = 5 时要 NCA 比两种步数都少、各 ≥ 4/5 个种子）", txt, vB)
+    near5, near10 = r_near(SW[5], base(o5))[0], r_near(SW[10], base(o10))[0]
+    up, down = sum(d5[s] > d10[s] for s in d5 if s in d10), sum(d5[s] < d10[s] for s in d5 if s in d10)
+    if near5 > near10 and up >= 4:
+        vM = "和“修正留得住是主要原因”一致（仍和一致性、平滑度混在一起）"
+    elif near5 > near10 and down >= 4:
+        vM = "留得越多不一定越好：t 太小时有别的代价，报告里写这个权衡"
+    else:
+        vM = "没有新证据"
+    R.row("决定规则：机制", "DP 在 t = 5 上最好的配置对 t = 10 上最好的：航点 1–4 的 r，成功率逐种子比",
+          f"{tlab(o5)}：航点 1–4 的 r {near5:.2f}，成功率 {v5:.1f}；{tlab(o10)}：r {near10:.2f}，成功率 {v10:.1f}；"
+          f"t = 5 更高 {up}/5、更低 {down}/5", vM)
+
+
+# ----------------------------------------------------------------------------- 第 21.15 节：post 加大 margin 的对照
+
+MARGIN_TAGS = ((0.15, "s1_main", "s1_lidar"), (0.25, "s1_main_m05", "s1_lidar_m05"),
+               (0.35, "s7_m07", "s7_m07"), (0.45, "s7_m09", "s7_m09"))     # (margin（m）, 解析代价的 tag, LiDAR 的 tag)
+MG_ETA = {"interleave": 0.3, "post": 0.1}                                  # 同第 21.4、21.6 节
+N_S7 = {"s7_m07": 240, "s7_m09": 120}                                      # 跑完时的评估次数（runs/irsim/run_s7.sh）
+
+
+def margin_rows():
+    """{margin（m）: (解析代价的结果, LiDAR σ = 10 cm 的结果)}。"""
+    return {m: ([r for r in load(ta) if r.get("cost", "analytic") == "analytic"],
+                [r for r in load(tl) if r.get("cost") == "lidar10"]) for m, ta, tl in MARGIN_TAGS}
+
+
+def mg_seed(rows, guide, scenes=SCENES, key="success"):
+    """{种子: 指标 × 100}：每个种子取 场景 × 三种生成器 的平均（主比较是 left、random2、big × 三种生成器）；缺组合的种子不算。"""
+    per = {}
+    for sc in scenes:
+        for m in NAME:
+            for s, v in by_seed(rows, key, method=m, scene=sc, guide=guide, eta=MG_ETA[guide]).items():
+                per.setdefault(s, []).append(100 * v)
+    return {s: float(np.mean(v)) for s, v in per.items() if len(v) == len(scenes) * len(NAME)}
+
+
+def check_margin(R):
+    """第 21.15 节：post 加大 margin（0.35、0.45 m）能不能追上 margin 0.25 m 的 interleave（LiDAR σ = 10 cm）。
+    预测和决定规则是跑之前写的；主比较是 left、random2、big × 三种生成器的平均，random4 另报。"""
+    R.head("第 21.15 节：post 加大 margin 的对照（LiDAR σ = 10 cm）")
+    if any(len(load(t)) < n for t, n in N_S7.items()):
+        R.note("还没有结果（或还没跑完）。")
+        return
+    M = margin_rows()
+
+    def f(v, nd=1):
+        return f"{v:.{nd}f}" if np.isfinite(v) else "–"
+
+    R.note("三种生成器（NCA 再生、DP 热启动 3 步、10 步，DP 加噪到 t = 50）的平均，单位 %（最小间隙是 cm）；interleave η 0.3，"
+           "post η 0.1。“掉” = 解析代价 − σ = 10 cm。超时只看解析代价；碰撞、成功回合的最小间隙（机器人边缘到真实障碍表面）"
+           "和间隙 < 5 cm 的成功回合只看 σ = 10 cm。margin 0.15、0.25 m 是第 21.4、21.6、21.8 节的结果，0.35、0.45 m 是这一节"
+           "跑的（interleave 只跑到 0.35 m）。")
+    for title, scenes in (("left、random2、big（主比较）", SCENES), ("random4", ("random4",))):
+        R.L += ["", title + "：", "",
+                "| 放法 | margin | 解析代价 | σ = 10 cm | 掉 | σ = 10 cm 逐种子 | 超时（解析） | 碰撞（σ 10） | 最小间隙（σ 10） "
+                "| 间隙 < 5 cm（σ 10） |", "|---|---|---|---|---|---|---|---|---|---|"]
+        for g in ("interleave", "post"):
+            for m in sorted(M):
+                A, L = M[m]
+                a, l = mg_seed(A, g, scenes), mg_seed(L, g, scenes)
+                if not a or not l:
+                    continue
+
+                def c(rows, k):
+                    return mean(mg_seed(rows, g, scenes, k))
+
+                R.L.append(f"| {g} | {m:.2f} m | {mean(a):.1f} | {mean(l):.1f} | {mean(a) - mean(l):.1f} | "
+                           + " / ".join(f"{l[s]:.1f}" for s in sorted(l)) + f" | {f(c(A, 'timeout'), 2)} | "
+                           f"{f(c(L, 'collision'))} | {f(c(L, 'clear_min'))} | {f(c(L, 'near_miss'))} |")
+    R.L += ["", "逐场景（%，NCA 再生 / DP 3 步 / DP 10 步；箭头左边是解析代价，右边是 σ = 10 cm）：", "",
+            "| 场景 | 放法 | margin 0.25 m | 0.35 m | 0.45 m |", "|---|---|---|---|---|"]
+    for sc in FIG_SCENES:
+        for g in ("interleave", "post"):
+            cells = []
+            for m in (0.25, 0.35, 0.45):
+                v = [[100 * mean(by_seed(rows, "success", method=me, scene=sc, guide=g, eta=MG_ETA[g])) for me in NAME]
+                     for rows in M[m]]
+                cells.append(" / ".join(f"{x:.1f}" for x in v[0]) + " → " + " / ".join(f"{x:.1f}" for x in v[1])
+                             if np.isfinite(v).all() else "–")
+            R.L.append(f"| {sc} | {g} | " + " | ".join(cells) + " |")
+    R.L.append("")
+    R.table = False
+
+    I25a, I25l = mg_seed(M[0.25][0], "interleave"), mg_seed(M[0.25][1], "interleave")
+    I35a, I35l = mg_seed(M[0.35][0], "interleave"), mg_seed(M[0.35][1], "interleave")
+    Pa = {m: mg_seed(M[m][0], "post") for m in (0.25, 0.35, 0.45)}
+    Pl = {m: mg_seed(M[m][1], "post") for m in (0.25, 0.35, 0.45)}
+    B, BA = mean(I25l), mean(I25a)                       # 基准：interleave、margin 0.25 m（87.9%、96.6%）
+
+    def got(ok, p):                                      # 给的可能性不过一半的预测，记发生没发生（同第 21.14 节）
+        return ("发生了" if ok else "没发生") + f"（给的可能性约 {p}%）"
+
+    # 决定规则（跑之前定的），预测 3 要用
+    ok = [m for m in (0.35, 0.45) if mean(Pl[m]) >= B - 1 and mean(Pa[m]) >= BA - 1]
+    low45 = sum(Pl[0.45][s] < I25l[s] for s in I25l if s in Pl[0.45])
+    if ok:
+        v = "间隙能解释"
+        n_ge = sum(Pl[ok[0]][s] >= I25l[s] for s in I25l if s in Pl[ok[0]])
+        res = (f"post {ok[0]:.2f} m：σ = 10 cm {mean(Pl[ok[0]]):.1f}%，解析代价 {mean(Pa[ok[0]]):.1f}%，两条都够；"
+               f"σ = 10 cm 不低于基准的种子 {n_ge}/5")
+    else:
+        v = "放在哪本身重要" if mean(Pl[0.45]) <= B - 3 and low45 >= 4 else "部分"
+        res = ("两个 margin 都不够：" + "；".join(f"{m:.2f} m 时 σ = 10 cm {mean(Pl[m]):.1f}%、解析代价 {mean(Pa[m]):.1f}%"
+                                            for m in (0.35, 0.45))
+               + f"；0.45 m 比基准低 {B - mean(Pl[0.45]):.1f} 个点，更低的种子 {low45}/5")
+    R.row("1. 解析代价，post 0.35 m", "≥ 96%（约 75%）", f"{mean(Pa[0.35]):.1f}%", mean(Pa[0.35]) >= 96)
+    R.row("1. 解析代价，post 0.45 m", f"≥ {BA - 1:.1f}%（基准减 1 个点，约 55%）", f"{mean(Pa[0.45]):.1f}%",
+          mean(Pa[0.45]) >= BA - 1)
+    R.row("2. σ = 10 cm，post 0.35 m", "80–90%（约 65%）", f"{mean(Pl[0.35]):.1f}%", 80 <= mean(Pl[0.35]) <= 90)
+    R.row("2. σ = 10 cm，post 0.45 m", "86–95%（约 60%）", f"{mean(Pl[0.45]):.1f}%", 86 <= mean(Pl[0.45]) <= 95)
+    pv = {"间隙能解释": 60, "部分": 25, "放在哪本身重要": 15}
+    R.row("3. 主比较的判定", "“间隙能解释”约 60%，“部分”约 25%，“放在哪本身重要”约 15%", f"“{v}”",
+          True if v == "间隙能解释" else f"错（给“{v}”的可能性约 {pv[v]}%）")
+    dp = {s: Pa[0.35][s] - Pl[0.35][s] for s in Pl[0.35] if s in Pa[0.35]}
+    di = {s: I35a[s] - I35l[s] for s in I35l if s in I35a}
+    n4 = sum(dp[s] > di[s] for s in dp if s in di)
+    R.row("4. margin 0.35 m 时 σ = 10 cm 比解析代价低：post 比 interleave 多", "≥ 4/5 个种子（约 80%）",
+          f"post 低 {mean(dp):.1f}，interleave 低 {mean(di):.1f} 个点；post 低得多 {n4}/5", n4 >= 4)
+    R.row("5. interleave 0.35 m，解析代价", "≥ 95%（约 65%）", f"{mean(I35a):.1f}%", mean(I35a) >= 95)
+    R.row("5. interleave 0.35 m，σ = 10 cm 比解析代价低", "≤ 4 个点（约 55%）", f"{mean(di):.1f} 个点", mean(di) <= 4)
+    r4 = ("random4",)
+    ra = {m: mean(mg_seed(M[m][0], "post", r4)) for m in (0.25, 0.45)}
+    rl = {m: mean(mg_seed(M[m][1], "post", r4)) for m in (0.25, 0.45)}
+    R.row("6. random4，post 的解析代价：0.45 m 比 0.25 m 低", "≥ 5 个点",
+          f"{ra[0.25]:.1f}% → {ra[0.45]:.1f}%（低 {ra[0.25] - ra[0.45]:.1f}）", got(ra[0.25] - ra[0.45] >= 5, 50))
+    R.row("6. random4，post 的 σ = 10 cm：0.45 m 比 0.25 m 高", "约 65%", f"{rl[0.25]:.1f}% → {rl[0.45]:.1f}%",
+          rl[0.45] > rl[0.25])
+    to = mean(mg_seed(M[0.45][0], "post", key="timeout"))
+    R.row("7. 超时：post 0.45 m，解析代价", "≥ 1%", f"{to:.2f}%", got(to >= 1, 40))
+    R.row("决定规则：摘要第二条", f"基准 interleave 0.25 m：σ = 10 cm {B:.1f}%，解析代价 {BA:.1f}%；post 要 σ = 10 cm "
+          f"≥ {B - 1:.1f}% 而且解析代价 ≥ {BA - 1:.1f}%", res, v)
+
+
+# ----------------------------------------------------------------------------- 图
+
+COL = {"nca_warm": "#2a78d6", "dp_warm": "#eb6834", "dp_warm10": "#1baf7a"}   # 分类色第 1、2、3 位，和其他图一致
+MARK = {"nca_warm": "o", "dp_warm": "s", "dp_warm10": "^"}                    # 形状是第二重编码
+INK, INK2, MUTED, GRID, SURF = "#1f1f1e", "#5f5e5a", "#8a8984", "#e6e5e0", "#fcfcfb"
+
+
+def style():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.sans-serif": ["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"],
+                         "axes.unicode_minus": False, "font.size": 9, "axes.edgecolor": MUTED, "axes.labelcolor": INK2,
+                         "xtick.color": INK2, "ytick.color": INK2, "axes.titlecolor": INK, "figure.facecolor": SURF,
+                         "axes.facecolor": SURF, "axes.spines.top": False, "axes.spines.right": False})
+    return plt
+
+
+def dots(ax, rows, key, groups, scale=1.0, ylabel="", title="", band=True, fs=8):
+    """分组点图：每组里三种方法并排，小点 = 种子，短横线 = 均值。groups：[(标签, 筛选条件 dict)]。
+    band：前一半是 interleave 0.3、后一半是 post 0.1 时，在刻度下面标出来，中间画分隔线。"""
+    w = 0.26
+    for gi, (label, kw) in enumerate(groups):
+        for mi, m in enumerate(NAME):
+            v = np.array(list(by_seed(rows, key, method=m, **kw).values()), float) * scale
+            if not len(v):
+                continue
+            x = gi + (mi - 1) * w
+            ax.scatter(np.full(len(v), x) + np.linspace(-0.05, 0.05, len(v)), v, s=11, color=COL[m], alpha=0.45,
+                       marker=MARK[m], lw=0, zorder=3)
+            ax.plot([x - 0.1, x + 0.1], [v.mean()] * 2, color=COL[m], lw=2.2, solid_capstyle="round", zorder=4)
+    ax.set_xticks(range(len(groups)))
+    ax.set_xticklabels([g[0] for g in groups], fontsize=fs)
+    ax.set_xlim(-0.6, len(groups) - 0.4)
+    if band:
+        h = len(groups) // 2
+        ax.axvline(h - 0.5, color=MUTED, lw=0.8, ls=(0, (2, 2)))
+        for lab, c in ((f"{GUIDES[0][0]} η {GUIDES[0][1]:g}", (h - 1) / 2), (f"{GUIDES[1][0]} η {GUIDES[1][1]:g}", h + (h - 1) / 2)):
+            ax.text(c, -0.13, lab, transform=ax.get_xaxis_transform(), ha="center", va="top", fontsize=8.5, color=INK)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=9.5, loc="left")
+
+
+def legend(fig, y):
+    from matplotlib.lines import Line2D
+    h = [Line2D([], [], color=COL[m], marker=MARK[m], lw=2.2, ms=6, label=NAME[m] + ("（10 次调用）" if m != "dp_warm" else "（3 次调用）"))
+         for m in NAME]
+    fig.legend(handles=h, loc="upper left", bbox_to_anchor=(0.06, y), ncol=3, frameon=False, fontsize=9)
+
+
+def gap_panel(a, settings, scenes=("random2", "random4")):
+    """interleave 0.3：每个设置下 NCA 再生比两种 DP 高多少成功率（个点）。小点 = 种子，短横线 = 均值，颜色 = 对比的 DP；
+    实心点 + 实线 = random2（2 个圆），空心点 + 虚线 = random4（4 个圆，第 21.8 节）。"""
+    from matplotlib.lines import Line2D
+    cols = [(sc, m) for sc in scenes for m in ("dp_warm", "dp_warm10")]
+    offs = dict(zip(cols, np.linspace(-0.33, 0.33, len(cols))))
+    allv = [0.0]
+    for si, (label, rows, kw) in enumerate(settings):
+        for sc, m in cols:
+            nca = by_seed(rows, "success", method="nca_warm", scene=sc, guide="interleave", eta=0.3, **kw)
+            dp = by_seed(rows, "success", method=m, scene=sc, guide="interleave", eta=0.3, **kw)
+            s = sorted(set(nca) & set(dp))
+            if not s:
+                continue
+            v = 100 * np.array([nca[i] - dp[i] for i in s])
+            allv += list(v)
+            x, hollow = si + offs[(sc, m)], sc != scenes[0]
+            a.scatter(np.full(len(v), x) + np.linspace(-0.035, 0.035, len(v)), v, s=12, marker=MARK[m], zorder=3,
+                      facecolor="none" if hollow else COL[m], edgecolor=COL[m], lw=0.8 if hollow else 0,
+                      alpha=0.75 if hollow else 0.45)
+            a.plot([x - 0.08, x + 0.08], [v.mean()] * 2, color=COL[m], lw=2.0, ls=(0, (1.2, 0.8)) if hollow else "-",
+                   solid_capstyle="round", zorder=4)
+    a.axhline(0, color=MUTED, lw=0.9, zorder=1)
+    a.set_xticks(range(len(settings)))
+    a.set_xticklabels([s[0] for s in settings], fontsize=7.5)
+    a.set_xlim(-0.6, len(settings) - 0.4)
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel("NCA 再生 − DP（成功率，个点）")
+    lo, hi = min(allv), max(allv)
+    a.set_ylim(lo - 0.04 * (hi - lo), hi + 0.16 * (hi - lo))            # 上面留一行给图例
+    a.legend(handles=[Line2D([], [], color=INK2, marker="o", ms=4.5, lw=1.6, label=f"{scenes[0]}（2 个圆）"),
+                      Line2D([], [], color=INK2, marker="o", ms=4.5, mfc="none", lw=1.6, ls=(0, (1.2, 0.8)),
+                             label=f"{scenes[1]}（4 个圆）")], loc="upper left", ncol=2, frameon=False, fontsize=7.5,
+             handlelength=2.2, columnspacing=1.2, borderaxespad=0.2)
+    a.set_title("(g) interleave 0.3：NCA 再生高出的成功率\n（颜色 = 对比的 DP；实心 = 2 个圆，空心 = 4 个圆）", fontsize=9.5,
+                loc="left")
+
+
+def drop_panel(a, M, L, X, Y):
+    """LiDAR 比解析代价低多少成功率（个点）。柱 = 4 个场景（FIG_SCENES）× 3 种方法的均值，点 = 每种方法（4 个场景平均）。
+    margin 0.15 m 的基准是 s1_main，0.25 m 的是 s1_main_m05。第 21.4、21.6 节正文里的数是前 3 个场景的平均。"""
+    from matplotlib.patches import Patch
+    groups = [("σ 5 cm\nmargin 0.15", M, L, "lidar5"), ("σ 5 cm\nmargin 0.25", X, Y, "lidar5"),
+              ("σ 10 cm\nmargin 0.15", M, L, "lidar10"), ("σ 10 cm\nmargin 0.25", X, Y, "lidar10")]
+    shade = {"interleave": "#cfcec8", "post": "#76756f"}
+    for gi, (label, base, noisy, cost) in enumerate(groups):
+        for k, (g, eta) in enumerate(GUIDES):
+            per_m = np.array([np.nanmean([100 * (mean(by_seed(base, "success", method=m, scene=sc, guide=g, eta=eta))
+                                                 - mean(by_seed(noisy, "success", method=m, scene=sc, guide=g, eta=eta, cost=cost)))
+                                          for sc in FIG_SCENES]) for m in NAME])
+            if not np.isfinite(per_m).any():
+                continue
+            x = gi + (k - 0.5) * 0.36
+            a.bar(x, np.nanmean(per_m), width=0.33, color=shade[g], zorder=2)
+            for mi, m in enumerate(NAME):
+                a.scatter(x + (mi - 1) * 0.085, per_m[mi], s=15, color=COL[m], marker=MARK[m], zorder=3, lw=0.6, edgecolor=SURF)
+    a.set_xticks(range(len(groups)))
+    a.set_xticklabels([g[0] for g in groups], fontsize=7.5)
+    a.set_xlim(-0.6, len(groups) - 0.4)
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel("比解析代价低的成功率（个点）")
+    a.legend(handles=[Patch(color=shade[g], label=f"{g} {eta:g}") for g, eta in GUIDES], loc="upper left", frameon=False, fontsize=8)
+    a.set_title("(h) LiDAR 噪声的代价：post 比 interleave 怕估计误差\n（margin 单位 m；柱 = 均值，点 = 各方法）", fontsize=9.5, loc="left")
+
+
+def plot():
+    plt = style()
+    T, M, L, V, F = load("s1_teleport"), load("s1_main"), load("s1_lidar"), load("s2_main"), load("s1_fast")
+    X, Y = load("s1_main_m05"), load("s1_lidar_m05")
+    show = {"random2": "2 圆", "random4": "4 圆"}        # 刻度上放不下 random2、random4 的全名
+    groups = [(show.get(sc, sc), dict(scene=sc, guide=g, eta=eta)) for g, eta in GUIDES for sc in FIG_SCENES]
+    fig, ax = plt.subplots(3, 3, figsize=(13.5, 12.4), gridspec_kw=dict(hspace=0.56, wspace=0.27, top=0.925))
+    fig.suptitle("IR-SIM 闭环和算力对齐的对照（种子 0–4，每种方式 500 回合）", x=0.06, y=0.985, ha="left", fontsize=12.5,
+                 color=INK, fontweight="bold")
+    legend(fig, 0.968)
+    # 第一行：平滑和一致性
+    dots(ax[0, 0], T, "cmd_kink_x100", groups, ylabel="最大拐折（×100）", title="(a) 瞬移执行：计划的最大拐折")
+    a = ax[0, 1]                                   # (b) 计划翻转：每个种子在 4 个场景 × 3 种引导上平均
+    for mi, m in enumerate(NAME):
+        per = {}
+        for r in sel(T, method=m):
+            if r["scene"] in FIG_SCENES:
+                per.setdefault(r["seed"], []).append(r["plan_flips"])
+        v = np.array([np.mean(x) for x in per.values()])
+        if not len(v):
+            continue
+        a.bar(mi, v.mean(), width=0.6, color=COL[m], alpha=0.85, zorder=2)
+        a.scatter(np.full(len(v), mi), v, s=10, color=INK, zorder=3, lw=0)
+        a.text(mi, v.max() + 0.006, f"{v.mean():.3f}", ha="center", va="bottom", fontsize=8.5, color=INK)
+    a.set_xticks(range(3))
+    a.set_xticklabels([NAME[m] for m in NAME], fontsize=8)
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel("每回合计划翻转次数")
+    a.set_title("(b) 瞬移执行：离障碍还远时绕行方向的翻转", fontsize=9.5, loc="left")
+    dots(ax[0, 2], L, "pass_flips", [(sc, dict(kw, cost="lidar0")) for sc, kw in groups], ylabel="每回合次数",
+         title="(c) IR-SIM：离圆 2.5 m 内计划改从另一侧绕\n（LiDAR σ 0，固定坐标的定义）")
+    # 第二行：有惯性时的执行和成功率，margin 0.15 m 对 0.25 m（加上机器人半径）
+    dots(ax[1, 0], M, "exec_kink_x100", groups, ylabel="执行拐折（×100）",
+         title="(d) IR-SIM（0.4 秒 / 航点，3 m/s²）：执行路径的最大拐折")
+    dots(ax[1, 1], M, "success", groups, scale=100, ylabel="成功率（%）", title="(e) IR-SIM 成功率：margin 0.15 m（同瞬移）")
+    dots(ax[1, 2], X, "success", groups, scale=100, ylabel="成功率（%）",
+         title="(f) IR-SIM 成功率：margin 0.25 m（加上机器人半径，探索）")
+    lo = min(ax[1, 1].get_ylim()[0], ax[1, 2].get_ylim()[0])          # 两格用同一个纵轴，方便对比
+    for a in (ax[1, 1], ax[1, 2]):
+        a.set_ylim(lo, 100.4)
+    # 第三行：再生的优势、感知误差、移动障碍
+    gap_panel(ax[2, 0], [("瞬移", T, {}), ("IR-SIM", M, {}), ("快档", F, {}), ("margin\n0.25 m", X, {}),
+                         ("+ LiDAR\n5 cm", Y, dict(cost="lidar5")), ("+ LiDAR\n10 cm", Y, dict(cost="lidar10"))])
+    drop_panel(ax[2, 1], M, L, X, Y)
+    mg = [("不引导", dict(guide="none")), ("interleave\n解析", dict(guide="interleave", eta=0.3, cost="analytic")),
+          ("post\n解析", dict(guide="post", eta=0.1, cost="analytic")),
+          ("interleave\nLiDAR 5", dict(guide="interleave", eta=0.3, cost="lidar5")),
+          ("post\nLiDAR 5", dict(guide="post", eta=0.1, cost="lidar5"))]
+    dots(ax[2, 2], V, "success", [(lab, dict(scene="moving", **kw)) for lab, kw in mg], scale=100, ylabel="成功率（%）",
+         title="(i) IR-SIM：移动障碍（margin 0.15 m）", band=False, fs=7.5)
+    os.makedirs(OUT, exist_ok=True)
+    fig.savefig(os.path.join(OUT, "irsim.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "irsim.png"))
+
+
+def keep_panel(a, base, keep, title, ylabel="成功率（%）"):
+    """第 21.9 节：每个场景里五种 interleave 的成功率。小点 = 种子，短横线 = 均值；实心 = 推完 x0 预测后重算 ε
+    （原来的实现，η 0.3），空心 = 保留 ε（η 取 0.1、0.3 里平均成功率高的那个，标在下面）。"""
+    from matplotlib.ticker import MaxNLocator
+    I3 = dict(guide="interleave", eta=0.3)
+    var = [("nca_warm", False), ("dp_warm", False), ("dp_warm", True), ("dp_warm10", False), ("dp_warm10", True)]
+    offs = np.linspace(-0.34, 0.34, len(var))
+    low = 100.0
+    for gi, sc in enumerate(FIG_SCENES):
+        for (m, kp), dx in zip(var, offs):
+            if kp:
+                e, d = best_eta(keep, m + "_keep", sc)
+            else:
+                e, d = None, by_seed(base, "success", method=m, scene=sc, **I3)
+            v = 100 * np.array(list(d.values()), float)
+            if not len(v):
+                continue
+            x = gi + dx
+            low = min(low, v.min())
+            a.scatter(np.full(len(v), x) + np.linspace(-0.03, 0.03, len(v)), v, s=13, marker=MARK[m], zorder=3,
+                      facecolor="none" if kp else COL[m], edgecolor=COL[m], lw=0.8 if kp else 0, alpha=0.8 if kp else 0.45)
+            a.plot([x - 0.065, x + 0.065], [v.mean()] * 2, color=COL[m], lw=2.0, ls=(0, (1.2, 0.8)) if kp else "-",
+                   solid_capstyle="round", zorder=4)
+            if kp:
+                a.text(x, -0.022, f"η {e:g}", transform=a.get_xaxis_transform(), ha="center", va="top", fontsize=6.5,
+                       color=MUTED)
+    a.set_xticks(range(len(FIG_SCENES)))
+    a.set_xticklabels([{"random2": "random2（2 圆）", "random4": "random4（4 圆）"}.get(sc, sc) for sc in FIG_SCENES])
+    a.tick_params(axis="x", pad=17)                   # 刻度标签往下挪，上面留给空心点的 η
+    a.set_xlim(-0.6, len(FIG_SCENES) - 0.4)
+    a.set_ylim(low - 0.05 * (100.5 - low), 100.5)
+    a.yaxis.set_major_locator(MaxNLocator(nbins=7, integer=True))
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel(ylabel)
+    a.set_title(title, fontsize=9.5, loc="left")
+
+
+def plot_keep():
+    """第 21.9 节的图 keep.png：DP 的 interleave 推完 x0 预测后重算 ε（原来）和保留 ε，瞬移和 IR-SIM（margin 0.25 m）。"""
+    from matplotlib.lines import Line2D
+    T, X, KT, KX = load("s1_teleport"), load("s1_main_m05"), load("s3_keep_teleport"), load("s3_keep_m05")
+    if not KT and not KX:
+        return
+    plt = style()
+    fig, ax = plt.subplots(1, 2, figsize=(13.5, 4.9), gridspec_kw=dict(wspace=0.2, top=0.78))
+    fig.suptitle("对照：DP 的 interleave 推完 x0 预测后不重算 ε（种子 0–4，每种方式 500 回合）", x=0.06, y=0.99,
+                 ha="left", fontsize=12, color=INK, fontweight="bold")
+    keep_panel(ax[0], T, KT, "(a) 瞬移执行（margin 0.15 m）")
+    keep_panel(ax[1], X, KX, "(b) IR-SIM（0.4 秒 / 航点，3 m/s²，margin 0.25 m）")
+    h = [Line2D([], [], color=COL["nca_warm"], marker=MARK["nca_warm"], lw=2.0, ms=6, label="NCA 再生")]
+    for m in ("dp_warm", "dp_warm10"):
+        h += [Line2D([], [], color=COL[m], marker=MARK[m], lw=2.0, ms=6, label=f"{NAME[m]}，推完重算 ε（原来的实现）"),
+              Line2D([], [], color=COL[m], marker=MARK[m], mfc="none", lw=2.0, ms=6, ls=(0, (1.2, 0.8)),
+                     label=f"{NAME[m]}，保留 ε（推动全部带进下一步）")]
+    fig.legend(handles=h, loc="upper left", bbox_to_anchor=(0.06, 0.935), ncol=3, frameon=False, fontsize=8.5)
+    fig.text(0.06, -0.04, "都是 interleave：NCA 和原来的实现 η 0.3；保留 ε 的 η 取 0.1、0.3 里平均成功率高的那个"
+             "（标在空心点下面）。小点 = 种子，短横线 = 均值。", fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "keep.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "keep.png"))
+
+
+ETA_STYLE = {"nca_warm": ("nca_warm", True), "dp_warm": ("dp_warm", True), "dp_warm_keep": ("dp_warm", False),
+             "dp_warm10": ("dp_warm10", True), "dp_warm10_keep": ("dp_warm10", False)}   # 颜色和形状跟哪种方法，实心 = 原来的实现
+
+
+def eta_curves(a, E, guide, etas, methods, title, scene="random4", ylo=None, ms=6):
+    """成功率随 η 的变化：线 = 5 个种子的均值，色带 = 种子的最小–最大；大圈 = 这一行最好的 η。
+    ylo：纵轴下限（个点）；均值低于它的点画在底边（向下的三角）。"""
+    from matplotlib.ticker import MaxNLocator, NullLocator
+    for m in methods:
+        base, filled = ETA_STYLE[m]
+        c = COL[base]
+        v = np.array([[100 * x for x in by_seed(E, "success", method=m, scene=scene, guide=guide, eta=e).values()]
+                      for e in etas])
+        a.fill_between(etas, v.min(1), v.max(1), color=c, alpha=0.10 if filled else 0.07, lw=0)
+        a.plot(etas, v.mean(1), color=c, lw=2.0 if ms >= 6 else 1.6, ls="-" if filled else (0, (1.2, 0.8)),
+               marker=MARK[base], ms=ms, mfc=c if filled else SURF, mec=c, mew=1.2, zorder=3)
+        o, d = pick(E, eta_opts([m], guide), scene=scene)
+        a.scatter([o[2]], [100 * mean(d)], s=25 * ms, facecolor="none", edgecolor=c, lw=1.2, zorder=4)
+        if ylo is not None:
+            lo = [e for e, x in zip(etas, v.mean(1)) if x < ylo]
+            a.scatter(lo, np.full(len(lo), ylo), marker="v", s=30, color=c, alpha=1.0 if filled else 0.55, lw=0,
+                      zorder=5, clip_on=False)
+    if ylo is not None:
+        a.set_ylim(ylo, 100.5)
+    a.set_xscale("log")
+    a.set_xticks(etas)
+    a.set_xticklabels([f"{e:g}" for e in etas])
+    a.xaxis.set_minor_locator(NullLocator())
+    a.set_xlabel("η（每次推动的步长）")
+    a.yaxis.set_major_locator(MaxNLocator(nbins=7, integer=True))
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel("成功率（%）")
+    a.set_title(title, fontsize=9.5, loc="left")
+
+
+def eta_legend(fig, x, y):
+    """η 扫描两张图共用的图例（4 栏，按栏排）：第一行是推完重算 ε 的实现，第二行是保留 ε 的实现，最后一栏是 (c) 的两种挑法。"""
+    from matplotlib.lines import Line2D
+    h = [Line2D([], [], color=COL["nca_warm"], marker=MARK["nca_warm"], lw=2.0, ms=6, label="NCA 再生"),
+         Line2D([], [], lw=0, label=" ")]                                         # 占位，让 NCA 单独占第一栏
+    for m in ("dp_warm", "dp_warm10"):
+        h += [Line2D([], [], color=COL[m], marker=MARK[m], lw=2.0, ms=6, label=f"{NAME[m]}（interleave：推完重算 ε）"),
+              Line2D([], [], color=COL[m], marker=MARK[m], mfc=SURF, lw=2.0, ms=6, ls=(0, (1.2, 0.8)),
+                     label=f"{NAME[m]}，interleave 保留 ε")]
+    h += [Line2D([], [], color=COL["nca_warm"], marker="o", lw=0, ms=5, alpha=0.6, label="(c) 全部回合上挑"),
+          Line2D([], [], color=COL["nca_warm"], marker="o", mfc="none", lw=0, ms=5, label="(c) 交叉验证")]
+    fig.legend(handles=h, loc="upper left", bbox_to_anchor=(x, y), ncol=4, frameon=False, fontsize=8.5)
+
+
+def plot_eta():
+    """第 21.10 节的图 eta.png：random4、IR-SIM margin 0.25 m 上成功率随 η 的变化（interleave、post），
+    以及 NCA 最好的配置减 DP 最好的配置，逐种子（全部回合上挑和交叉验证）。"""
+    E = load("s4_eta_m05")
+    if len(E) < N_ETA:
+        return
+    plt = style()
+    fig, ax = plt.subplots(1, 3, figsize=(15.5, 4.9), gridspec_kw=dict(width_ratios=[1.3, 1.0, 0.9], wspace=0.27, top=0.76))
+    fig.suptitle("η 扫描：random4（4 圆），IR-SIM，margin 0.25 m（种子 0–4，每种方式 500 回合）", x=0.06, y=0.99,
+                 ha="left", fontsize=12, color=INK, fontweight="bold")
+    eta_curves(ax[0], E, "interleave", ETA_I, VAR_I, "(a) interleave：边生成边推")
+    eta_curves(ax[1], E, "post", ETA_P, NAME, "(b) post：生成完再推")
+    lo = min(min(a.get_ylim()[0] for a in ax[:2]), 100)
+    for a in ax[:2]:
+        a.set_ylim(lo, 100.5)
+    # (c) NCA 最好的减 DP 最好的，逐种子
+    a = ax[2]
+    keys = [("interleave", "interleave"), ("post", "post"), ("两种放法", "两种放法\n都算")]
+    allv = [0.0, 3.0]
+    for gi, (k, _) in enumerate(keys):
+        c = compare(E, f"NCA {k}", f"DP {k}")
+        for dx, (da, db, filled) in ((-0.2, (c["da"], c["db"], True)), (0.2, (c["ca"], c["cb"], False))):
+            v = 100 * np.array([da[s] - db[s] for s in sorted(da)])
+            allv += list(v)
+            x = gi + dx
+            a.scatter(np.full(len(v), x) + np.linspace(-0.04, 0.04, len(v)), v, s=16, marker=MARK["nca_warm"],
+                      facecolor=COL["nca_warm"] if filled else "none", edgecolor=COL["nca_warm"], lw=0 if filled else 0.9,
+                      alpha=0.55 if filled else 0.9, zorder=3)
+            a.plot([x - 0.09, x + 0.09], [v.mean()] * 2, color=COL["nca_warm"], lw=2.2, solid_capstyle="round", zorder=4,
+                   ls="-" if filled else (0, (1.2, 0.8)))
+            a.annotate(f"{v.mean():+.1f}", (x, v.max()), xytext=(0, 5), textcoords="offset points", fontsize=8,
+                       color=INK2, va="bottom", ha="center")
+    a.axhline(0, color=INK2, lw=0.9)
+    a.axhline(3, color=MUTED, lw=0.8, ls=(0, (2, 2)))
+    a.set_xticks(range(len(keys)))
+    a.set_xticklabels([k[1] for k in keys])
+    a.set_xlim(-0.6, len(keys) - 0.4)
+    a.set_ylim(min(allv) - 2, max(allv) + 3)
+    a.grid(axis="y", color=GRID, lw=0.8)
+    a.set_axisbelow(True)
+    a.set_ylabel("NCA 减 DP（成功率，个点）")
+    a.set_title("(c) 各自最好的配置：NCA 减 DP", fontsize=9.5, loc="left")
+    eta_legend(fig, 0.06, 0.935)
+    fig.text(0.06, -0.05, "(a)(b)：线 = 种子均值，色带 = 种子的最小–最大，大圈 = 这一行平均成功率最高的 η；post 时两种实现完全一样。"
+             "(c)：小点 = 种子，短横线和上面的数字 = 均值，虚线 = 决定规则的 +3 个点；\n"
+             "DP 在两种步数、两种实现和所有 η 里挑，NCA 只在 η 里挑；交叉验证 = 每个种子的 500 个回合分成两半，"
+             "在一半上挑（5 个种子合起来挑），在另一半上算。", fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "eta.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "eta.png"))
+
+
+def plot_eta_scenes():
+    """第 21.11 节的图 eta_scenes.png：四个场景（IR-SIM margin 0.25 m）上成功率随 η 的变化（上两行），
+    以及每种方法用自己最好的 η 时 NCA 减 DP，逐种子（下一行：interleave、post、两种放法都算）。"""
+    EE = {sc: load_eta(sc) for sc in ETA_SCENES}
+    if any(len(E) < N_ETA for E in EE.values()):
+        return
+    plt = style()
+    fig = plt.figure(figsize=(16.5, 12.2))
+    gs = fig.add_gridspec(3, 1, height_ratios=[1, 1, 1.05], hspace=0.42, top=0.875, bottom=0.08, left=0.06, right=0.985)
+    top = gs[0:2].subgridspec(2, 4, hspace=0.42, wspace=0.22)
+    fig.suptitle("η 扫描：四个场景，IR-SIM，margin 0.25 m，解析代价（种子 0–4，每种方式 500 回合）", x=0.06, y=0.985,
+                 ha="left", fontsize=12.5, color=INK, fontweight="bold")
+    for j, sc in enumerate(ETA_SCENES):
+        E = EE[sc]
+        for i, (guide, etas, ms) in enumerate((("interleave", ETA_I, VAR_I), ("post", ETA_P, NAME))):
+            a = fig.add_subplot(top[i, j])
+            floor = [100 * mean(opt_success(E, (m, guide, e), scene=sc)) for m in ms for e in etas
+                     if guide == "post" or e >= 0.15]
+            ylo = max(0.0, math.floor(min(floor)) - 2.0)
+            eta_curves(a, E, guide, etas, ms, f"({'ab'[i]}{j + 1}) {sc}（{N_CIRC[sc]} 个圆）· {guide}", scene=sc, ylo=ylo,
+                       ms=5)
+            if j:
+                a.set_ylabel("")
+    # 下一行：各自最好的配置，NCA 减 DP
+    bot = gs[2].subgridspec(1, 3, wspace=0.22)
+    for gi, k in enumerate(KIND):
+        a = fig.add_subplot(bot[0, gi])
+        allv = [0.0]
+        for j, sc in enumerate(ETA_SCENES):
+            c = compare(EE[sc], f"NCA {k}", f"DP {k}", sc)
+            for dx, (da, db, filled) in ((-0.17, (c["da"], c["db"], True)), (0.17, (c["ca"], c["cb"], False))):
+                v = 100 * np.array([da[s] - db[s] for s in sorted(da)])
+                allv += list(v)
+                x = j + dx
+                a.scatter(np.full(len(v), x) + np.linspace(-0.035, 0.035, len(v)), v, s=15, marker=MARK["nca_warm"],
+                          facecolor=COL["nca_warm"] if filled else "none", edgecolor=COL["nca_warm"],
+                          lw=0 if filled else 0.9, alpha=0.55 if filled else 0.9, zorder=3)
+                a.plot([x - 0.08, x + 0.08], [v.mean()] * 2, color=COL["nca_warm"], lw=2.2, solid_capstyle="round",
+                       zorder=4, ls="-" if filled else (0, (1.2, 0.8)))
+                a.annotate(f"{v.mean():+.1f}", (x, v.max()), xytext=(0, 4), textcoords="offset points", fontsize=7.5,
+                           color=INK2, va="bottom", ha="center")
+        a.axhline(0, color=INK2, lw=0.9)
+        a.set_xticks(range(len(ETA_SCENES)))
+        a.set_xticklabels([f"{sc}\n{N_CIRC[sc]} 个圆" for sc in ETA_SCENES])
+        a.set_xlim(-0.55, len(ETA_SCENES) - 0.45)
+        a.set_ylim(min(allv) - 1.5, max(allv) + 2.5)
+        a.grid(axis="y", color=GRID, lw=0.8)
+        a.set_axisbelow(True)
+        if gi == 0:
+            a.set_ylabel("NCA 减 DP（成功率，个点）")
+        a.set_title(f"(c{gi + 1}) 各自最好的配置，NCA 减 DP：{KIND[k]}" + ("（interleave、post 都算）" if k == "两种放法" else ""),
+                    fontsize=9.5, loc="left")
+    eta_legend(fig, 0.055, 0.955)
+    fig.text(0.06, 0.012, "(a)(b)：线 = 种子均值，色带 = 种子的最小–最大，大圈 = 这一行平均成功率最高的 η；纵轴下限按每格的数据定，"
+             "均值低于下限的点画在底边（▼）；post 时两种实现完全一样。\n"
+             "(c)：小点 = 种子，短横线和上面的数字 = 均值；DP 在两种步数、两种实现和所有 η 里挑，NCA 只在 η 里挑；"
+             "交叉验证 = 每个种子的 500 个回合分成两半，在一半上挑（5 个种子合起来挑），在另一半上算。",
+             fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "eta_scenes.png"), dpi=150, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "eta_scenes.png"))
+
+
+def plot_retain():
+    """第 21.12 节的图 retain.png：(a) t = 50 时修正留下的比例 r（random4、left）；(b) random4 上 DP 的 r 随热启动加噪步数 t 的变化；
+    (c) random4 的成功率随 t 的变化（每种配置用这个 t 上最好的 η）；(d) 瞬移的计划翻转随 t 的变化。NCA 没有 t，画成横线。
+    第 21.13 节的 t = 10、第 21.14 节的 t = 5 跑完以后也画上。"""
+    P = load("s6_probe_m05")
+    W = {50: P, 35: load("s6_wt35_m05"), 20: load("s6_wt20_m05"), 10: load("s6_wt10_m05"), 5: load("s6_wt5_m05")}
+    T = {50: load("s1_teleport"), 35: load("s6_wt35_teleport"), 20: load("s6_wt20_teleport"),
+         10: load("s6_wt10_teleport"), 5: load("s6_wt5_teleport")}
+    E = load("s4_eta_m05")
+    if len(P) < 60 or any(len(W[t]) < N_WT or len(T[t]) < 120 for t in (35, 20)):
+        return
+    done = lambda t: len(W[t]) >= N_WT and len(T[t]) >= 120
+    ts = WTS5 if done(10) and done(5) else WTS4 if done(10) else WTS     # 画到哪个 t
+    from matplotlib.lines import Line2D
+    plt = style()
+    fig, ax = plt.subplots(1, 4, figsize=(18.5, 4.8), gridspec_kw=dict(width_ratios=[1.35, 1, 1, 1], wspace=0.33, top=0.74))
+    fig.suptitle("引导加上的修正在下一次规划里留下多少，DP 热启动少加噪（种子 0–4，每种方式 500 回合）", x=0.06, y=0.99,
+                 ha="left", fontsize=12, color=INK, fontweight="bold")
+
+    def st(m):
+        base, filled = ETA_STYLE[m]
+        return COL[base], MARK[base], filled
+
+    def finish(a, title, ylabel):
+        a.grid(axis="y", color=GRID, lw=0.8)
+        a.set_axisbelow(True)
+        a.set_ylabel(ylabel)
+        a.set_title(title, fontsize=9.5, loc="left")
+
+    def t_axis(a):
+        a.set_xlim(54, ts[-1] - 4)                            # 往右噪声越小
+        a.set_xticks(ts)
+        a.set_xlabel("DP 热启动加噪到第 t 步（往右噪声越小）")
+
+    def curve(a, v, m):
+        c, mk, filled = st(m)
+        a.fill_between(ts, v.min(1), v.max(1), color=c, alpha=0.10 if filled else 0.07, lw=0)
+        a.plot(ts, v.mean(1), color=c, lw=2.0, ls="-" if filled else (0, (1.2, 0.8)), marker=mk, ms=6,
+               mfc=c if filled else SURF, mec=c, mew=1.2, zorder=3)
+
+    def nca_line(a, v, ls, lab):
+        a.axhspan(min(v), max(v), color=COL["nca_warm"], alpha=0.08, lw=0)
+        a.axhline(np.mean(v), color=COL["nca_warm"], lw=1.6, ls=ls)
+        a.annotate(lab, (53.5, np.mean(v)), xytext=(0, 3), textcoords="offset points", ha="left", va="bottom", fontsize=8,
+                   color=INK2)
+
+    # (a) t = 50 的 r
+    a = ax[0]
+    groups = [("random4", "interleave", 0.15), ("left", "interleave", 0.15), ("random4", "post", 0.05), ("left", "post", 0.05)]
+    for gi, (sc, g, e) in enumerate(groups):
+        for mi, m in enumerate(NAME):
+            ma = m + "_keep" if g == "interleave" and m != "nca_warm" else m
+            c, mk, filled = st(ma)
+            v = np.array(list(by_seed(P, "probe_r1", method=ma, scene=sc, guide=g, eta=e).values()))
+            if not len(v):
+                continue
+            x = gi + (mi - 1) * 0.26
+            a.scatter(np.full(len(v), x) + np.linspace(-0.05, 0.05, len(v)), v, s=14, marker=mk, zorder=3,
+                      facecolor=c if filled else "none", edgecolor=c, lw=0 if filled else 0.9, alpha=0.5 if filled else 0.85)
+            a.plot([x - 0.1, x + 0.1], [v.mean()] * 2, color=c, lw=2.2, solid_capstyle="round", zorder=4,
+                   ls="-" if filled else (0, (1.2, 0.8)))
+    a.axhline(0, color=INK2, lw=0.9)
+    a.axvline(1.5, color=MUTED, lw=0.8, ls=(0, (2, 2)))
+    a.set_xticks(range(len(groups)))
+    a.set_xticklabels([sc for sc, _, _ in groups])
+    a.set_xlim(-0.6, len(groups) - 0.4)
+    for lab, cx in (("interleave η 0.15", 0.5), ("post η 0.05", 2.5)):
+        a.text(cx, -0.13, lab, transform=a.get_xaxis_transform(), ha="center", va="top", fontsize=8.5, color=INK)
+    finish(a, "(a) t = 50：引导加上的修正，在下一次规划\n（不引导）里留下多少", "修正留下的比例 r")
+    # (b) DP 的 r 随 t
+    a = ax[1]
+    for o in DP4:
+        curve(a, np.array([[x for _, x in sorted(by_seed(W[t], "probe_r1", method=o[0], scene="random4", guide=o[1],
+                                                         eta=o[2]).items())] for t in ts]), o[0])
+    nca_line(a, list(by_seed(P, "probe_r1", method="nca_warm", scene="random4", guide="interleave", eta=0.15).values()),
+             "-", "NCA，interleave 0.15")
+    nca_line(a, list(by_seed(P, "probe_r1", method="nca_warm", scene="random4", guide="post", eta=0.05).values()),
+             (0, (3, 2)), "NCA，post 0.05")
+    t_axis(a)
+    finish(a, "(b) random4：r 随 t 的变化\n（DP interleave η 0.15、post η 0.05）", "修正留下的比例 r")
+    # (c) random4 的成功率随 t（每种配置用这个 t 上最好的 η）
+    a = ax[2]
+    for m, g, etas in (("dp_warm_keep", "interleave", WT_I), ("dp_warm10_keep", "interleave", WT_I),
+                       ("dp_warm", "post", WT_P), ("dp_warm10", "post", WT_P)):
+        v = []
+        for t in ts:
+            o, d = pick(E if t == 50 else W[t], [(m, g, e) for e in etas])
+            v.append([100 * d[s] for s in sorted(d)])
+        curve(a, np.array(v), m)
+    for fam, ls, lab in (("NCA interleave", "-", "NCA，interleave"), ("NCA post", (0, (3, 2)), "NCA，post")):
+        o, d = pick(E, FAM[fam])
+        nca_line(a, [100 * x for x in d.values()], ls, f"{lab} η {o[2]:g}")
+    t_axis(a)
+    finish(a, "(c) random4：成功率随 t 的变化\n（每种配置用这个 t 上最好的 η）", "成功率（%）")
+    # (d) 瞬移的计划翻转
+    a = ax[3]
+    for m in ("dp_warm", "dp_warm10"):
+        curve(a, np.array([[x for _, x in sorted(flips(T[t], m).items())] for t in ts]), m)
+    nca_line(a, list(flips(T[50], "nca_warm").values()), "-", "NCA（三种引导平均）")
+    a.set_yscale("log")
+    t_axis(a)
+    finish(a, "(d) 瞬移：计划翻转\n（4 个场景 × 3 种引导平均）", "计划翻转（次 / 回合，对数）")
+    h = [Line2D([], [], color=COL["nca_warm"], marker=MARK["nca_warm"], lw=2.0, ms=6, label="NCA 再生（没有 t，画成横线）")]
+    for m in ("dp_warm", "dp_warm10"):
+        h += [Line2D([], [], color=COL[m], marker=MARK[m], lw=2.0, ms=6, label=f"{NAME[m]}，post（(d)：三种引导平均）"),
+              Line2D([], [], color=COL[m], marker=MARK[m], mfc=SURF, lw=2.0, ms=6, ls=(0, (1.2, 0.8)),
+                     label=f"{NAME[m]}，interleave 保留 ε")]
+    fig.legend(handles=h, loc="upper left", bbox_to_anchor=(0.06, 0.935), ncol=3, frameon=False, fontsize=8.5)
+    fig.text(0.06, -0.06, "r = 第 k 次规划时引导加上的修正 D0（引导的一支减不引导的一支，同样的状态和随机数）在第 k + 1 次规划（两支都不引导，"
+             "同样的观测和随机数）里还剩多少：Σ D1·D0 / Σ D0·D0（对齐的 12 个航点），只算修正 ≥ 1 cm 的对。\n"
+             "(a)：小点 = 种子，短横线 = 均值。(b)–(d)：线 = 种子均值，色带 = 种子的最小–最大；NCA 的横线和浅色带同样是均值和范围。"
+             "IR-SIM margin 0.25 m；瞬移 margin 0.15 m（同 s1_teleport），DP 是原来的实现。", fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "retain.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "retain.png"))
+
+
+def plot_margin():
+    """第 21.15 节的图 margin.png：成功率随代价的 margin 的变化，post 和 interleave，解析代价（虚线）和 LiDAR σ = 10 cm（实线）。
+    (a) left、random2、big × 三种生成器平均（主比较）；(b) random4（三种生成器平均）。"""
+    if any(len(load(t)) < n for t, n in N_S7.items()):
+        return
+    from matplotlib.lines import Line2D
+    M = margin_rows()
+    plt = style()
+    fig, ax = plt.subplots(1, 2, figsize=(12.5, 4.9), gridspec_kw=dict(wspace=0.28, top=0.78))
+    fig.suptitle("post 加大 margin，能不能追上 interleave（LiDAR σ = 10 cm；种子 0–4，每种方式 500 回合）", x=0.06, y=0.99,
+                 ha="left", fontsize=12, color=INK, fontweight="bold")
+    GS = {"interleave": (MUTED, "o"), "post": (INK, "s")}          # 放法用深浅和形状区分，颜色在别的图里是生成器
+    for a, (title, scenes) in zip(ax, (("(a) left、random2、big（主比较，摘要第二条）", SCENES),
+                                       ("(b) random4（四个圆，缝窄）", ("random4",)))):
+        ys = []
+        for g in ("interleave", "post"):
+            c, mk = GS[g]
+            for k, ls in ((0, (0, (3, 2))), (1, "-")):
+                pts = [(m, np.array(list(d.values()))) for m in sorted(M) for d in [mg_seed(M[m][k], g, scenes)] if d]
+                x, mu = [m for m, _ in pts], np.array([v.mean() for _, v in pts])
+                if k == 1:
+                    a.fill_between(x, [v.min() for _, v in pts], [v.max() for _, v in pts], color=c, alpha=0.13, lw=0)
+                a.plot(x, mu, color=c, ls=ls, lw=2.0 if k else 1.4, marker=mk, ms=6 if k else 5, mfc=c if k else SURF,
+                       mec=c, mew=1.2, zorder=3)
+                ys += list(mu)
+        a.axhline(mean(mg_seed(M[0.25][1], "interleave", scenes)), color=INK2, lw=0.9, ls=(0, (1, 2)), zorder=1)
+        lo, hi = min(ys), max(ys)
+        a.set_ylim(lo - 0.08 * (hi - lo), hi + 0.08 * (hi - lo))
+        a.set_xticks([m for m, _, _ in MARGIN_TAGS])
+        a.set_xlim(0.12, 0.48)
+        a.set_xlabel("代价的 margin（m，计划离障碍表面的距离，含机器人半径 0.1 m）")
+        a.set_ylabel("成功率（%）")
+        a.grid(axis="y", color=GRID, lw=0.8)
+        a.set_axisbelow(True)
+        a.set_title(title, fontsize=9.5, loc="left")
+    h = [Line2D([], [], color=INK, marker="s", lw=2.0, ms=6, label="post η 0.1，LiDAR σ 10 cm"),
+         Line2D([], [], color=INK, marker="s", mfc=SURF, lw=1.4, ms=5, ls=(0, (3, 2)), label="post，解析代价（真实的圆）"),
+         Line2D([], [], color=MUTED, marker="o", lw=2.0, ms=6, label="interleave η 0.3，LiDAR σ 10 cm"),
+         Line2D([], [], color=MUTED, marker="o", mfc=SURF, lw=1.4, ms=5, ls=(0, (3, 2)), label="interleave，解析代价"),
+         Line2D([], [], color=INK2, lw=0.9, ls=(0, (1, 2)), label="基准：interleave，margin 0.25 m，σ 10 cm")]
+    fig.legend(handles=h, loc="upper left", bbox_to_anchor=(0.06, 0.94), ncol=3, frameon=False, fontsize=8.5)   # 一列一种放法
+    fig.text(0.06, -0.06, "成功率 = 三种生成器（NCA 再生、DP 热启动 3 步、10 步，DP 加噪到 t = 50）的平均，(a) 再对三个场景平均；"
+             "线 = 种子均值，色带 = 5 个种子的最小–最大（只画 σ 10 cm）。\n"
+             "margin 0.15、0.25 m 来自第 21.4、21.6、21.8 节，0.35、0.45 m 来自第 21.15 节（interleave 只跑到 0.35 m）。",
+             fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "margin.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "margin.png"))
+
+
+def load_paths(scene, seed=0, tag="s1_main"):
+    for d in ("runs", "results"):
+        p = os.path.join(HERE, d, "irsim", tag, "paths", f"{scene}_seed{seed}.npz")
+        if os.path.exists(p):
+            return np.load(p)
+    return None
+
+
+def box_side(p):
+    """路径从中央矩形哪一侧绕过：−1 左，+1 右（世界坐标；还没走到矩形那一排就停了的，看最后的位置）。"""
+    m = np.abs(p[:, 1] - 5.0) < 0.75
+    return np.sign(p[m, 0].mean() - 5.0) if m.any() else np.sign(p[-1, 0] - 5.0)
+
+
+def plot_paths():
+    """同一个回合上三种方法的闭环轨迹（IR-SIM，interleave 0.3，种子 0，三种方法从矩形同一侧绕过的回合）。
+    第一排：random2 里第一个 NCA 成功、两种 DP 都撞的回合；第二排：left 里第一个 NCA 撞、DP 10 步成功的回合
+    （这两排 margin 0.15 m）；第三排：random4 里第一个 NCA 成功、DP 10 步撞的回合（margin 0.25 m，第 21.8 节）。"""
+    from matplotlib.patches import Circle, Rectangle
+    plt = style()
+    G = "interleave_0.3"
+    picks = []
+    for scene, tag, want in (
+            ("random2", "s1_main", lambda s: (s["nca_warm"] == 1) & (s["dp_warm"] == 2) & (s["dp_warm10"] == 2)),
+            ("left", "s1_main", lambda s: (s["nca_warm"] == 2) & (s["dp_warm10"] == 1)),
+            ("random4", "s1_main_m05", lambda s: (s["nca_warm"] == 1) & (s["dp_warm10"] == 2))):
+        z = load_paths(scene, tag=tag)
+        if z is None:
+            continue
+        s = {m: z[f"{m}__{G}__status"] for m in NAME}
+        # 只挑三种方法从矩形同一侧绕过的回合，免得差别其实来自选了不同的路线
+        side = {m: np.array([box_side(z[f"{m}__{G}__P"][i, :z[f"{m}__{G}__nstep"][i] + 1]) for i in range(len(s[m]))])
+                for m in NAME}
+        same = (side["nca_warm"] == side["dp_warm"]) & (side["nca_warm"] == side["dp_warm10"])
+        e = np.flatnonzero(want(s) & same)
+        if len(e):
+            picks.append((scene, z, int(e[0]), "margin 0.25 m" if tag.endswith("_m05") else "margin 0.15 m"))
+    if not picks:
+        return
+    fig, ax = plt.subplots(len(picks), 3, figsize=(12, 5.0 * len(picks)), squeeze=False,
+                           gridspec_kw=dict(hspace=0.16, wspace=0.08, top=0.95 if len(picks) > 2 else 0.9))
+    fig.suptitle("同一个回合上的闭环轨迹（IR-SIM，0.4 秒 / 航点，加速度上限 3 m/s²，interleave η 0.3，种子 0）",
+                 x=0.06, ha="left", fontsize=12, color=INK, fontweight="bold")
+    for row, (scene, z, e, mg) in enumerate(picks):
+        rad = float(z["radius"])
+        circ = z["circ"][e]
+        for col, m in enumerate(NAME):
+            a = ax[row, col]
+            k = f"{m}__{G}__"
+            st, L = int(z[k + "status"][e]), int(z[k + "nstep"][e])
+            P, REF = z[k + "P"][e, :L + 1], z[k + "REF"][e, :L]
+            err = np.linalg.norm(REF - P[:L], axis=1)
+            a.add_patch(Rectangle((5 - 1.1, 5 - 0.75), 2.2, 1.5, fc="#d9d8d3", ec="none", zorder=1))
+            for cx, cy, cr in circ:
+                c = (cx * 5 + 5, cy * 5 + 5)
+                a.add_patch(Circle(c, cr * 5, fc="#d9d8d3", ec="none", zorder=1))
+                a.add_patch(Circle(c, cr * 5 + rad, fc="none", ec=MUTED, lw=0.7, ls=(0, (2, 2)), zorder=1))
+            plans, alive = z[k + "plans"][:, e], z[k + "plan_alive"][:, e]
+            for pl, al, p0 in zip(plans, alive, z[k + "plan_pos"][:, e]):
+                if al:
+                    w = np.vstack([p0, pl])
+                    a.plot(w[:, 0], w[:, 1], color=COL[m], lw=0.6, alpha=0.35, zorder=2)
+                    a.scatter(pl[:4, 0], pl[:4, 1], s=6, color=COL[m], alpha=0.6, lw=0, zorder=3)
+            a.plot(P[:, 0], P[:, 1], color=INK, lw=1.4, zorder=4)
+            a.scatter([5], [9.25], marker="*", s=90, color=INK, zorder=5)
+            if st == 2:
+                a.scatter([P[-1, 0]], [P[-1, 1]], marker="x", s=70, color=INK, lw=2, zorder=6)
+                a.annotate("碰撞", (P[-1, 0], P[-1, 1]), xytext=(8, -4), textcoords="offset points", fontsize=8.5, color=INK)
+                res = f"撞了（撞前 0.5 秒内跟踪误差最大 {100 * err[max(0, L - 5):L].max():.0f} cm）"
+            else:
+                res = f"{'成功' if st == 1 else '超时'}（跟踪误差最大 {100 * err.max():.0f} cm）"
+            a.set_title(f"{NAME[m]}\n{res}", fontsize=9.5, loc="left", color=INK)
+            a.set_xlim(1.0, 9.0)
+            a.set_ylim(0.3, 9.7)
+            a.set_aspect("equal")
+            a.set_xticks([])
+            a.set_yticks([])
+            for sp in a.spines.values():
+                sp.set_visible(False)
+        ax[row, 0].text(-0.04, 0.5, f"{scene}，回合 {e}（{mg}）", transform=ax[row, 0].transAxes, rotation=90, ha="right",
+                        va="center", fontsize=10, color=INK)
+    fig.text(0.06, 0.04 if len(picks) > 1 else 0.0,
+             "黑线 = 机器人实际走的路径；彩色细线 = 每次规划的 16 个航点（点 = 这次要执行的前 4 个）；灰色 = 障碍，"
+             "虚线 = 障碍加上机器人半径（机器人中心进到虚线里就算碰撞）。", fontsize=8.5, color=INK2)
+    fig.savefig(os.path.join(OUT, "paths.png"), dpi=160, bbox_inches="tight")
+    print("写了", os.path.join(OUT, "paths.png"), [(s, e, mg) for s, _, e, mg in picks])
+
+
+def main():
+    R = Report()
+    R.L.append("# 第 21 节的预测核对（viz_irsim.py 生成）")
+    check_sanity(R)
+    check_dp10(R)
+    check_main(R)
+    check_fast(R)
+    check_lidar(R)
+    check_moving(R)
+    explore_margin(R)
+    check_random4(R)
+    check_keep(R)
+    check_eta(R)
+    check_eta_other(R)
+    check_retain(R)
+    check_t10(R)
+    check_t5(R)
+    check_margin(R)
+    os.makedirs(OUT, exist_ok=True)
+    text = "\n".join(R.L) + "\n"
+    with open(os.path.join(OUT, "checks.md"), "w", encoding="utf-8") as f:
+        f.write(text)
+    print(text)
+    plot()
+    plot_paths()
+    plot_keep()
+    plot_eta()
+    plot_eta_scenes()
+    plot_retain()
+    plot_margin()
+
+
+if __name__ == "__main__":
+    main()

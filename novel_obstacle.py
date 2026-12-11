@@ -3,7 +3,8 @@
 新障碍实验：测试时在绕行路线上放训练时没见过的圆形障碍，策略看不到它，只能通过可微代价（引导）知道。
 比较 NCA 和小 Diffusion Policy，在同样的避障代价、同样的梯度步数和步长下：
   none：      不引导（看策略自己会撞多少）；
-  interleave：生成过程中推（NCA 每长一步推一次；DP 把同样多次推动分到各个去噪步，推的是 x0 预测）；
+  interleave：生成过程中推（NCA 每长一步推一次；DP 把同样多次推动分到各个去噪步，推的是 x0 预测，
+              推完按推过的 x0 重算 ε；GuidedDP 的 keep_eps 改成不重算，是 NOTES.md 第 21.9 节的对照）；
   post：      生成完再推同样多次，生成器不参与（逐航点修补）。
 梯度步数：冷启动 / 每次新噪声 / 固定噪声 32 次，再生 / 热启动 10 次（NCA 和 DP 相同）。
 
@@ -12,6 +13,8 @@
   big：   随机一侧的路线正中放一个半径 0.16 的圆（比 --push_frac 训练里的圆都大）；
   random2：左右两条路线上各放一个圆（半径 0.08），中心取在一条随机示范式路线上（再加一点扰动），
           所以无论选哪边都要绕开。
+  random4：左右两条路线上各放一前一后两个圆（半径 0.08，路线进度 0.30–0.42 和 0.58–0.70），取法同 random2；
+          任意两个圆的边相距 ≥ 0.1（0.5 m），圆边离矩形 ≥ 0.03，不满足的回合整个重抽（NOTES.md 第 21.8 节为 irsim_nav.py 加的）。
 
 模型：NCA 用 runs/precision/w1_seed<s>/nca_latent.pt（精度损失权重 1，目前最好的 NCA）；
 DP 用 runs/novel/dp_seed<s>/dp_policy.pt（multi_seed.py 里的小 DP 配置，6000 轮）。
@@ -56,6 +59,27 @@ def make_scene(name, E, rng):
             y = A.START[1] + (A.GOAL[1] - A.START[1]) * u + rng.normal(0.0, 0.03, E)
             out.append(np.stack([x, y, np.full(E, 0.08)], 1))
         return np.stack(out, 1).astype(np.float32)
+    if name == "random4":     # 每条路线上一前一后两个圆；圆之间、圆和矩形之间太挤的回合整个重抽
+        out = np.zeros((E, 4, 3), np.float32)
+        todo = np.arange(E)
+        while len(todo):
+            n, c = len(todo), []
+            for side in (-1.0, 1.0):
+                for lo, hi in ((0.30, 0.42), (0.58, 0.70)):
+                    amp = rng.uniform(0.5, 0.7, n)
+                    u = rng.uniform(lo, hi, n)
+                    w = np.clip((u - 0.2) / 0.6, 0.0, 1.0)
+                    x = side * amp * 0.5 * (1.0 - np.cos(2.0 * np.pi * w)) + rng.normal(0.0, 0.03, n)
+                    y = A.START[1] + (A.GOAL[1] - A.START[1]) * u + rng.normal(0.0, 0.03, n)
+                    c.append(np.stack([x, y, np.full(n, 0.08)], 1))
+            c = np.stack(c, 1)                                                        # (n, 4, 3)
+            gap = np.linalg.norm(c[:, :, None, :2] - c[:, None, :, :2], axis=-1) - 0.16 + 9.0 * np.eye(4)
+            q = np.abs(c[..., :2]) - np.array([A.BOX_HW, A.BOX_HH])                   # 圆边到矩形的距离
+            to_box = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(-1), 0.0) - c[..., 2]
+            ok = (gap.min((1, 2)) >= 0.1) & (to_box.min(1) >= 0.03)
+            out[todo[ok]] = c[ok]
+            todo = todo[~ok]
+        return out
     if name == "big":         # 比推动训练里的圆（半径 ≤ 0.12）大：随机一侧放一个半径 0.16 的圆
         side = np.where(rng.random(E) < 0.5, -1.0, 1.0)
         y = rng.uniform(-0.1, 0.1, E)
@@ -125,9 +149,10 @@ class GuidedNCA:
 
 
 class GuidedDP(DB.DPPlanner):
-    def __init__(self, policy, mode, pusher, guide):
+    def __init__(self, policy, mode, pusher, guide, keep_eps=False):
+        """keep_eps：interleave 推完 x0 预测以后不重算 ε（默认重算，推动只有一部分带进下一步，NOTES.md 第 21.8、21.9 节）。"""
         super().__init__(policy, mode, 10, "leading", 50, 3)
-        self.pusher, self.guide = pusher, guide
+        self.pusher, self.guide, self.keep_eps = pusher, guide, keep_eps
 
     def denoise(self, x, obs, ts, total):
         P, c = self.p, self.p.norm(obs)
@@ -138,9 +163,11 @@ class GuidedDP(DB.DPPlanner):
             a = P.ac[t]
             a_prev = P.ac[ts[i + 1]] if i + 1 < len(ts) else torch.ones(())
             x0 = ((x - (1 - a).sqrt() * eps) / a.sqrt()).clamp(-1, 1)
+            eps = (x - a.sqrt() * x0) / (1 - a).sqrt()        # 裁剪后的 ε（同 diffusion_baseline.py 的去噪）
             if self.guide == "interleave" and pushes[i]:      # 推 x0 预测；推完不再裁剪，否则会抹掉推到数据范围外的修正
                 x0 = P.norm(self.pusher(P.unnorm(x0.transpose(1, 2)), obs, pushes[i])).transpose(1, 2)
-            eps = (x - a.sqrt() * x0) / (1 - a).sqrt()
+                if not self.keep_eps:                         # 默认：按推过的 x0 重算 ε，x_{t-1} 里只留下推动的一部分
+                    eps = (x - a.sqrt() * x0) / (1 - a).sqrt()
             x = a_prev.sqrt() * x0 + (1 - a_prev).sqrt() * eps
         plan = P.unnorm(x.transpose(1, 2))
         if self.guide == "post":
