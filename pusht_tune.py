@@ -163,7 +163,14 @@ TRAIN_VARIANTS.update({
     "se_global_ns1": SE + ["--nca_global", "1", "--noise_start", "1.0"],
     "se_global_ns025": SE + ["--nca_global", "1", "--noise_start", "0.25"],
 })
-TRAIN_JOB = {"dp_small_dag": "dp", "dp_small_dart": "dp", "dp_small_rescue": "dp", "dp_small_rescue2": "dp"}   # 其余都是 NCA
+# 第十二轮：对照。NCA 唯一稳的优势是成功率，但它和小 DP 的训练目标不同（min-of-K + 精度损失 vs 去噪），还不能归到结构上。
+# fm_small：小 DP 的 U-Net 和超参，训练目标换成流匹配；mlp_imle：训练目标和超参与 se_global 相同，生成器换成一次前向的 MLP
+TRAIN_VARIANTS.update({
+    "fm_small": P.VARIANTS["dp_small"][1] + ["--dp_method", "flow"],
+    "mlp_imle": SE,                                                  # 平滑项 + EMA（MLP 没有 --nca_global 这类结构选项）
+})
+TRAIN_JOB = {"dp_small_dag": "dp", "dp_small_dart": "dp", "dp_small_rescue": "dp", "dp_small_rescue2": "dp",
+             "fm_small": "dp", "mlp_imle": "mlp"}                    # 其余都是 NCA
 DAGGER_SEED = 200000                                                 # 收集 DAgger 数据的环境种子（测试种子 100000–100499，不重叠）
 DART_SEED = 300000                                                   # 收集 DART 数据的环境种子
 DART_SIGMAS = (0.0, 15.0, 30.0, 45.0)                                # 每个回合抽一个 σ：每个动作块整体平移 N(0, σ²)（像素）
@@ -183,11 +190,13 @@ RESCUE_PAIRS = {"se_global_rescue": "se_global_dart", "dp_small_rescue": "dp_sma
                 "se_global_rescue2": "se_global_rescue", "dp_small_rescue2": "dp_small_rescue"}
 BIG_SEED = 600000                                                    # 大样本对比的环境种子：种子 s 用 BIG_SEED + 10000·s 起
 BIG_PAIRS = [("se_global_rescue2", "dp_small_rescue2"), ("se_global_rescue", "dp_small_rescue"),   # 同一轮的 NCA 对小 DP
-             ("se_global_rescue2", "se_global_rescue"), ("dp_small_rescue2", "dp_small_rescue")]   # 第十轮对第九轮
+             ("se_global_rescue2", "se_global_rescue"), ("dp_small_rescue2", "dp_small_rescue"),   # 第十轮对第九轮
+             ("se_global", "dp_small"), ("se_global", "mlp_imle"),          # 第十二轮（只用示范）：NCA 对小 DP、对同目标的 MLP
+             ("se_global", "fm_small"), ("fm_small", "dp_small")]           # NCA 对流匹配、流匹配对 DDIM
 
 
 def model_kind(m):
-    return "dp" if m in ("dp", "dp_small") or TRAIN_JOB.get(m) == "dp" else "nca"
+    return "dp" if m in ("dp", "dp_small") else TRAIN_JOB.get(m, "nca")   # nca / dp（含流匹配）/ mlp
 
 
 def eval_one(job):
@@ -266,6 +275,8 @@ def stage_summary(a):
             continue
         seeds = [s for s in range(5) if os.path.exists(os.path.join(root, f"{v}_seed{s}", "metrics.json"))]
         for st in ("fresh", "fixed", "warm"):
+            if not all(st in m for m in M):                               # MLP 没有再生
+                continue
             r = [m[st] for m in M]
             L.append(f"| {name} | {','.join(map(str, seeds))} | {M[0]['params']} | {st} | {P.fmt([x['score'] for x in r], nd=3)}"
                      f" | {P.fmt([x['success'] for x in r], True)} | {P.fmt([x['action_rough'] for x in r])}"
@@ -984,9 +995,10 @@ def stage_steps(a):
     print(text)
 
 
-FINAL_MODES = {"dp_small": ("fresh", "warm"), "dp": ("fresh", "fixed"),   # 各自最好的两种执行方式；NCA 只比冷启动
+FEW = ("fresh@1", "fresh@2", "fresh@4")                               # 冷启动只采 1、2、4 步（第十二轮，比较流匹配和 DDIM 的少步数）
+FINAL_MODES = {"dp_small": ("fresh", "warm") + FEW, "dp": ("fresh", "fixed"),   # 各自最好的两种执行方式；NCA、MLP 只比冷启动
                "dp_small_dag": ("fresh", "warm"), "dp_small_dart": ("fresh", "warm"), "dp_small_rescue": ("fresh", "warm"),
-               "dp_small_rescue2": ("fresh", "warm")}
+               "dp_small_rescue2": ("fresh", "warm"), "fm_small": ("fresh", "warm") + FEW}
 
 
 def final_one(job):
@@ -995,7 +1007,9 @@ def final_one(job):
     torch.set_num_threads(1)
     kind = model_kind(model)
     root = BASE if model in ("nca", "dp", "dp_small") else OUT
-    pl = P.make_planner(kind, os.path.join(root, f"{model}_seed{s}", f"{kind}.pt"), mode)
+    base, _, k = mode.partition("@")                                     # fresh@k：DP / 流匹配冷启动只采 k 步
+    kw = dict(dp_steps=int(k), dp_spacing="trailing") if k else {}       # DDIM 少步数时用 trailing（leading 1 步等于没去噪）
+    pl = P.make_planner(kind, os.path.join(root, f"{model}_seed{s}", f"{kind}.pt"), base, **kw)
     met, tr = P.rollout(pl, n, s + 1)
     best, succ = np.asarray(tr["best"]), np.asarray(tr["success"]).astype(bool)
     met.update(catastrophic=float(np.mean(best < 0.5)), near=float(np.mean((best >= 0.9) & ~succ)), episodes=n)
@@ -1020,7 +1034,8 @@ def stage_final(a):
                   f"  catastrophic {met['catastrophic']:.3f}", flush=True)
     json.dump({"/".join(k): v for k, v in R.items()}, open(jpath, "w", encoding="utf-8"), indent=1)
     L = ["# 最终对比（每个种子 500 个测试回合，测试种子 100000–100499；均值 ± 种子间标准差）\n",
-         "彻底失败 = 最好覆盖率 < 0.5；差一点 = 最好覆盖率 ≥ 0.9 但没有成功。毫秒数是 500 个环境一批、有负载的服务器上测的，只看量级。\n",
+         "彻底失败 = 最好覆盖率 < 0.5；差一点 = 最好覆盖率 ≥ 0.9 但没有成功。毫秒数是 500 个环境一批、有负载的服务器上测的，只看量级。"
+         "fresh@k = DP / 流匹配（fm_small）冷启动只采 k 步（默认 10 步；DDIM 少步数时用 trailing 时间表）；mlp_imle 是一次前向。\n",
          "| 模型 | 执行方式 | 种子 | 得分 | 成功率 | 彻底失败 | 差一点 | 动作粗糙度 | 毫秒 / 次规划 |", "|---|---|---|---|---|---|---|---|---|"]
     for m, mode in dict.fromkeys((k[0], k[1]) for k in R):
         seeds = sorted(k[2] for k in R if k[:2] == (m, mode))

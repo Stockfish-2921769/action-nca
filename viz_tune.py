@@ -28,11 +28,15 @@ DART 时还有学生自己卡住的状态（没见过），以及测试时卡住
 第五张图（有 big.json 时画 big.png，NOTES.md 19.11）：大样本对比。上：第九、十轮的 NCA 和小 DP 的得分、成功率、
 彻底失败率（每个种子 8000 个新回合，和 500 个测试回合的均值并排）；下：同样回合上的配对差和 95% 区间。
 
+第六张图（big.json 里有第十二轮的四个模型时画 contrast.png，NOTES.md 19.13）：只用示范的对照。左：得分（大样本）；
+中：彻底失败分成卡住 / 没卡住；右：冷启动采样步数和得分（小 DP 的 DDIM、流匹配 1/2/4/10 步，NCA 32 步，MLP 一次前向）。
+
 数据：runs/pusht_tune/ 下的 cat.json、attract.json、steps.json、diag.json、final.json、dagger.json、dagger_fit.json、
 dart_fit.json、takeover.json、rescue.json、rescue_fit.json、paths.json、big.json（pusht_tune.py 生成）；没有 runs/ 时读
 results/pusht_tune/。
 
-用法：python viz_tune.py   →   results/pusht_tune/tune.png、dagger.png、dart.png、rescue.png、rescue2.png、paths.png、big.png
+用法：python viz_tune.py   →   results/pusht_tune/tune.png、dagger.png、dart.png、rescue.png、rescue2.png、paths.png、big.png、
+      contrast.png
 """
 import json
 import os
@@ -122,7 +126,7 @@ def panel_cat(ax, cat, diag, final):
     ax.set_xlabel("彻底失败率（%）；点 = 种子（100 回合），竖线 = 均值，浅色点 = 只有 1 个种子，◇ = 500 回合 × 3 个种子的均值",
                   fontsize=8)
     ax.grid(axis="x", color=GRID, lw=0.8)
-    nca_big = [np.mean(x) for m, x in big.items() if not m.startswith("dp") and len(x) >= 3]
+    nca_big = [np.mean(x) for m, x in big.items() if m in dict(VARIANTS) and len(x) >= 3]   # 只算 NCA（不含流匹配、MLP）
     title = (f"彻底失败率：NCA {min(nca_big):.1f}–{max(nca_big):.1f}%，小 DP {np.mean(big['dp_small']):.1f}%，"
              f"DP {np.mean(big['dp']):.1f}%（500 回合）" if nca_big and "dp_small" in big and "dp" in big else
              f"彻底失败率：小 DP {np.mean(ref['dp_small']):.1f}%，DP {np.mean(ref['dp']):.1f}%")
@@ -738,6 +742,89 @@ def big_figure(big, final):
     print("saved", BIG_OUT)
 
 
+# 第十二轮的对照（NOTES.md 19.13）：都只用示范
+CONTRAST_OUT = os.path.join(HERE, "results", "pusht_tune", "contrast.png")
+CON_MODELS = [("se_global", "NCA（se_global）", COL["nca"]), ("fm_small", "流匹配（小 U-Net）", "#8a5cd1"),
+              ("dp_small", "小 DP（DDIM）", COL["dp_small"]), ("mlp_imle", "MLP（和 NCA 同目标）", "#9a7b4f")]
+CON_TITLES = dict(
+    title="对照（只用示范）：同目标的 MLP 大量卡住；流匹配和 NCA 成功率相当，得分都不如小 DP；流匹配只在 1–2 步时比 DDIM 强",
+    score="得分（24000 个新回合）：小 DP > 流匹配 > NCA ≫ 同目标的 MLP",
+    cat="彻底失败（每 100 个回合）：NCA、流匹配、MLP 大多是卡住，\n小 DP 只有一半",
+    steps="少步数：流匹配 1–2 步时远好于 DDIM，4 步起 DDIM 反超",
+)
+
+
+def contrast_figure(final, big):
+    """左：大样本（每个种子 8000 个新回合）的得分，点 = 种子，竖线 = 3 个种子的均值，右边标成功率；
+    中：彻底失败分成卡住 / 没卡住（每 100 个回合，3 个种子合起来）；右：冷启动采样步数（每次规划的网络调用次数）和得分
+    （每个种子 500 个测试回合，3 个种子的均值）：小 DP 和流匹配 1、2、4、10 步，NCA 长 32 步，MLP 一次前向。"""
+    fig, axs = plt.subplots(1, 3, figsize=(13.5, 4.6), gridspec_kw=dict(width_ratios=[1.05, 1.0, 1.0], wspace=0.42))
+    fig.subplots_adjust(top=0.74)                                        # 给两行副标题和两行面板标题留地方
+    ys = np.arange(len(CON_MODELS))[::-1]
+    ax = axs[0]                                                          # 得分
+    for y, (m, lab, col) in zip(ys, CON_MODELS):
+        v = [big["models"][f"{m}/{s}"]["score"] for s in "012"]
+        ax.scatter(v, [y] * 3, s=22, color=col, edgecolor=SURF, lw=0.8, zorder=3)
+        ax.vlines(np.mean(v), y - 0.28, y + 0.28, color=INK, lw=1.6, zorder=4)
+    ax.set_yticks(ys, [f"{lab}\n成功率 {100 * big['models'][f'{m}/all']['success']:.1f}%" for m, lab, _ in CON_MODELS],
+                  fontsize=8.5)                                          # 成功率放进纵轴标签，不压住点
+    ax.set_xlim(0.6, 1.0)
+    ax.set_xlabel("得分（平均最好覆盖率）")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    ax.set_title(CON_TITLES["score"], fontsize=9, loc="left")
+    ax = axs[1]                                                          # 彻底失败：卡住 / 没卡住
+    cap = 12.0
+    for y, (m, lab, col) in zip(ys, CON_MODELS):
+        d = big["decomp"][m]
+        n = big["models"][f"{m}/all"]["episodes"]
+        st, ns = 100 * sum(d["stall"]) / n, 100 * sum(d["nonstall"]) / n
+        ax.barh(y, min(st, cap), height=0.55, color=col, zorder=3)
+        ax.barh(y, min(ns, cap - min(st, cap)), left=min(st, cap), height=0.55, color=col, alpha=0.35, zorder=3)
+        txt = f"{st + ns:.1f}（卡住 {st:.1f}）"
+        if st + ns > cap:                                                # MLP 超出横轴：截断，标出实际数
+            ax.text(cap - 0.15, y, f"→ {txt}", fontsize=7.5, color=SURF, va="center", ha="right", zorder=5)
+        else:
+            ax.text(st + ns + 0.2, y, txt, fontsize=7.5, color=INK2, va="center")
+    ax.set_yticks(ys, [])
+    ax.set_xlim(0, cap)
+    ax.set_xlabel("彻底失败的回合（每 100 个）；深色 = 卡住，浅色 = 没卡住")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    ax.set_title(CON_TITLES["cat"], fontsize=9, loc="left")
+    ax = axs[2]                                                          # 少步数
+    ymin = 0.6
+    mean = lambda m, mode: np.mean([final[f"{m}/{mode}/{s}"]["score"] for s in "012"])
+    for m, lab, col in CON_MODELS:
+        if m in ("dp_small", "fm_small"):
+            xs = [1, 2, 4, 10]
+            v = [mean(m, f"fresh@{k}") for k in (1, 2, 4)] + [mean(m, "fresh")]
+            ax.plot(xs, np.maximum(v, ymin + 0.004), color=col, lw=2.0, marker="o", ms=5.5, mec=SURF, zorder=3,
+                    label="小 DP（DDIM）" if m == "dp_small" else "流匹配（Euler）", clip_on=False)
+            for x, val in zip(xs, v):
+                if val < ymin:                                           # DDIM 1 步崩了，画在下沿，标出实际数
+                    ax.annotate(f"{val:.2f}（崩了）", (x, ymin + 0.004), xytext=(6, 6), textcoords="offset points",
+                                fontsize=7.5, color=INK2)
+        else:
+            x = 32 if m == "se_global" else 1
+            ax.scatter([x], [mean(m, "fresh")], s=48, color=col, edgecolor=SURF, lw=1, zorder=4,
+                       marker="s" if m == "se_global" else "D", label="NCA，长 32 步" if m == "se_global" else "同目标 MLP，一次前向")
+    ax.set_xscale("log")
+    ax.set_xticks([1, 2, 4, 10, 32], ["1", "2", "4", "10", "32"])
+    ax.minorticks_off()
+    ax.set_ylim(ymin, 0.97)
+    ax.set_xlabel("每次规划的网络调用次数")
+    ax.set_ylabel("得分（500 个测试回合 × 3 个种子）")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.legend(loc="lower right", bbox_to_anchor=(1.0, 0.12), fontsize=7.5, frameon=False)   # 让出左下角的 DDIM 1 步标注
+    ax.set_title(CON_TITLES["steps"], fontsize=9, loc="left")
+    fig.suptitle(CON_TITLES["title"], x=0.06, y=0.995, ha="left", fontsize=12, color=INK, fontweight="bold")
+    fig.text(0.06, 0.915, "都只用示范、3 个种子。流匹配 = 小 DP 的 U-Net 和超参，训练目标换成流匹配；同目标的 MLP = 训练目标和超参与 se_global "
+             "相同（min-of-K + 精度损失 + 平滑项），生成器换成一次前向的 MLP。\n左、中：每个种子 8000 个新回合（环境种子 600000 + 10000·s 起），"
+             "卡住 = 彻底失败的回合里推杆停住；右：每个种子 500 个测试回合，DDIM 少于 10 步时用 trailing 时间表。",
+             fontsize=8, color=INK2, va="top", linespacing=1.5)
+    fig.savefig(CONTRAST_OUT, dpi=150, bbox_inches="tight")
+    print("saved", CONTRAST_OUT)
+
+
 def main():
     cat, att, steps, diag = load("cat.json"), load("attract.json"), load("steps.json"), load("diag.json")
     final = load("final.json") if os.path.exists(os.path.join(SRC, "final.json")) else {}
@@ -771,7 +858,10 @@ def main():
     if os.path.exists(os.path.join(SRC, "paths.json")):
         paths_figure(load("paths.json"))
     if os.path.exists(os.path.join(SRC, "big.json")):
-        big_figure(load("big.json"), final)
+        bj = load("big.json")
+        big_figure(bj, final)
+        if all(f"{m}/all" in bj["models"] for m, _, _ in CON_MODELS) and "fm_small/fresh@1/0" in final:
+            contrast_figure(final, bj)
 
 
 if __name__ == "__main__":

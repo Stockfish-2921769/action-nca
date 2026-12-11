@@ -12,7 +12,9 @@ Push-T（状态版）上的 Action NCA 与 Diffusion Policy。
 
 模型（都在 GPU 上训练）：
   NCA：隐变量 NCA，min-of-K（K = 8）+ 精度损失 + 样本池再生训练（和 action_nca.train 同一套做法）；
-  DP： 条件 1D U-Net + DDIM（diffusion_baseline.DiffusionPolicy），EMA。
+  DP： 条件 1D U-Net + DDIM（diffusion_baseline.DiffusionPolicy），EMA；--dp_method flow 换成流匹配 + Euler（FlowPolicy）；
+  MLP（--job mlp）：同目标对照，训练目标和超参与 NCA 的冷启动部分相同（min-of-K + 精度损失 + 平滑项，共用 --nca_*、--k、
+       --prec_* 等），生成器换成一次前向的 MLP，没有再生。
 评估（CPU）：测试种子 100000 起，每种方式 --episodes 个回合，每回合最多 300 步（和 Diffusion Policy 相同）。
   得分 = 每回合覆盖率奖励的最大值（clip(覆盖率 / 0.95, 0, 1)）的平均；成功 = 覆盖率曾超过 0.95。
   动作粗糙度 = 执行的目标位置的二阶差分（像素）；推杆粗糙度同理；
@@ -49,7 +51,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data", "pusht", "pusht_cchi_v7_replay.zarr")
 T_P, T_A, MAX_STEPS, TEST_SEED = A.T_P, 8, 300, 100000
 SETTINGS = {"nca": [("每次新 z", "fresh"), ("z 固定", "fixed"), ("再生", "warm")],
-            "dp": [("每次新噪声", "fresh"), ("固定噪声", "fixed"), ("热启动", "warm")]}
+            "dp": [("每次新噪声", "fresh"), ("固定噪声", "fixed"), ("热启动", "warm")],
+            "mlp": [("每次新 z", "fresh"), ("z 固定", "fixed")]}
 
 
 # ----------------------------------------------------------------------------- 数据
@@ -189,13 +192,84 @@ def train_nca(O, Y, NXT, a, dev):
     return ema if ema is not None else model
 
 
+class MLPGen(nn.Module):
+    """同目标对照的生成器：(观测, z) → 16 步计划，一次前向。输出是相对当前推杆位置的位移；最后一层初始化为 0，
+    初始输出就是停在原地，和 NCA 的初始行为（更新为 0）一样。"""
+
+    def __init__(self, obs_dim, z_dim, width=256, layers=3):
+        super().__init__()
+        dims = [obs_dim + z_dim] + [width] * layers
+        mods = []
+        for i, o in zip(dims[:-1], dims[1:]):
+            mods += [nn.Linear(i, o), nn.ReLU()]
+        self.net = nn.Sequential(*mods, nn.Linear(width, T_P * 2))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        self.z_dim = z_dim
+
+    def forward(self, obs, z):
+        return obs[:, None, :2] + self.net(torch.cat([obs, z], 1)).view(-1, T_P, 2)   # (B, T_P, 2)，归一化坐标
+
+
+def train_mlp(O, Y, a, dev):
+    """同目标对照：训练目标和 train_nca 的冷启动部分完全一样（min-of-K + 精度损失 + 平滑项 + EMA，超参共用 --nca_iters、
+    --nca_lr、--k、--z_dim、--prec_*、--smooth_weight、--nca_ema、--exec_weight），只是生成器换成 MLPGen，没有再生。"""
+    torch.manual_seed(a.seed)
+    O, Y = torch.as_tensor(O, device=dev), torch.as_tensor(Y, device=dev)
+    N, B, K, Zd = len(O), a.batch, a.k, a.z_dim
+    model = MLPGen(O.shape[1], Zd, a.mlp_width, a.mlp_layers).to(dev)
+    ema = copy.deepcopy(model).requires_grad_(False) if a.nca_ema > 0 else None
+    wt = torch.ones(T_P, 1, device=dev)
+    wt[:T_A] = a.exec_weight
+    sq = lambda p, t: ((p - t) ** 2 * wt).sum((1, 2))
+    rough = lambda p: ((p[:, 2:] - 2 * p[:, 1:-1] + p[:, :-2]) ** 2).sum((1, 2)).mean()
+    opt = torch.optim.Adam(model.parameters(), lr=a.nca_lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.nca_iters, eta_min=a.nca_lr * 0.05)
+    lib_rel = (Y - O[:, None, :2]).reshape(N, -1)
+    noise = lambda o: torch.cat([o[:, :4] + a.obs_noise * torch.randn_like(o[:, :4]), o[:, 4:]], 1)
+    t0 = time.time()
+    for it in range(1, a.nca_iters + 1):
+        idx = torch.randint(0, N, (B,), device=dev)
+        obs, tgt = noise(O[idx]), Y[idx]
+        with torch.no_grad():                                          # min-of-K（同 train_nca）
+            zk = torch.randn(B * K, Zd, device=dev)
+            err = sq(model(obs.repeat_interleave(K, 0), zk), tgt.repeat_interleave(K, 0)).view(B, K)
+            z = zk.view(B, K, Zd)[torch.arange(B, device=dev), err.argmin(1)]
+        p = model(obs, z)
+        loss_c = sq(p, tgt).mean()
+        loss_p = torch.zeros((), device=dev)
+        if a.prec_weight > 0:                                          # 精度损失（同 train_nca）
+            M = a.prec_samples
+            pobs = obs.repeat_interleave(M, 0)
+            rel = (model(pobs, torch.randn(B * M, Zd, device=dev)) - pobs[:, None, :2]).reshape(B * M, -1)
+            near = torch.cdist(obs, O) < a.prec_radius
+            near[torch.arange(B, device=dev), idx] = True
+            e2 = torch.cdist(rel, lib_rel) ** 2
+            loss_p = e2.masked_fill(~near.repeat_interleave(M, 0), float("inf")).min(1).values.mean()
+        loss = loss_c + a.prec_weight * loss_p + (a.smooth_weight * rough(p) if a.smooth_weight > 0 else 0.0)
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if ema is not None:
+            decay = min(a.nca_ema, (1 + it) / (10 + it))
+            with torch.no_grad():
+                for pe, q in zip(ema.parameters(), model.parameters()):
+                    pe.lerp_(q, 1 - decay)
+        if it == 1 or it % a.log_every == 0:
+            print(f"[mlp] it {it:6d}  cold {loss_c.item():.4f}  prec {loss_p.item():.4f}  {time.time() - t0:.0f}s", flush=True)
+    return ema if ema is not None else model
+
+
 def train_dp(O, Y, a, dev):
     torch.manual_seed(a.seed)
     O, Y = torch.as_tensor(O, device=dev), torch.as_tensor(Y, device=dev)
     N, B, cd = len(O), a.batch, O.shape[1] - 2
     one = torch.ones(2)
-    policy = DB.DiffusionPolicy(-one, one, dims=tuple(a.dp_dims), k=a.dp_kernel, t_dim=a.dp_t_dim, groups=a.dp_groups,
-                                cond_lo=-torch.ones(cd), cond_hi=torch.ones(cd)).to(dev)   # 数据已归一化到 [−1, 1]
+    cls = DB.FlowPolicy if a.dp_method == "flow" else DB.DiffusionPolicy   # 流匹配：同一个 U-Net，只换训练目标
+    policy = cls(-one, one, dims=tuple(a.dp_dims), k=a.dp_kernel, t_dim=a.dp_t_dim, groups=a.dp_groups,
+                 cond_lo=-torch.ones(cd), cond_hi=torch.ones(cd)).to(dev)   # 数据已归一化到 [−1, 1]
     ema = copy.deepcopy(policy).requires_grad_(False)
     opt = torch.optim.AdamW(policy.parameters(), lr=a.dp_lr, weight_decay=1e-6)
     warm = 500
@@ -249,10 +323,29 @@ class NCAPlan:
         return A.plan_of(self.s)
 
 
+class MLPPlan:
+    """MLP 生成器的规划器：fresh 每次新 z，fixed 整个回合同一个 z（没有再生）。"""
+
+    def __init__(self, model, mode):
+        self.m, self.mode, self.zd = model, mode, model.z_dim
+
+    def reset(self, E):
+        self.E, self.calls = E, 0
+        self.z = torch.randn(E, self.zd)
+
+    @torch.no_grad()
+    def plan(self, obs):
+        if self.mode != "fixed":
+            self.z = torch.randn(self.E, self.zd)
+        self.calls += 1
+        return self.m(obs, self.z)
+
+
 class DPPlan:
-    def __init__(self, policy, mode, steps=10, warm_t=50, warm_steps=3):
+    def __init__(self, policy, mode, steps=10, warm_t=50, warm_steps=3, spacing="leading"):
+        """spacing：DDIM 冷启动的时间表（默认 leading，和原版 Diffusion Policy 一样；步数很少时要用 trailing）；流匹配不用。"""
         self.p, self.mode = policy, mode
-        self.ts, self.warm_ts = policy.schedule(steps, "leading"), policy.warm_schedule(warm_t, warm_steps)
+        self.ts, self.warm_ts = policy.schedule(steps, spacing), policy.warm_schedule(warm_t, warm_steps)
 
     def reset(self, E):
         self.E, self.prev, self.calls = E, None, 0
@@ -324,10 +417,15 @@ def rollout(planner, episodes, seed, start=TEST_SEED):
 
 
 def make_planner(kind, path, mode, cold_steps=32, warm_steps=10, dp_steps=10, dp_warm_steps=3, fire_rate=None,
-                 warm_refresh=0, z_scale=1.0):
-    """从 nca.pt / dp.pt 建规划器（CPU）。fire_rate 不为 None 时覆盖 NCA 训练时的更新概率；
-    warm_refresh > 0 时 NCA 再生每隔这么多次规划冷启动一次；z_scale 缩放 NCA 的随机 z。"""
+                 warm_refresh=0, z_scale=1.0, dp_spacing="leading"):
+    """从 nca.pt / dp.pt / mlp.pt 建规划器（CPU）。fire_rate 不为 None 时覆盖 NCA 训练时的更新概率；
+    warm_refresh > 0 时 NCA 再生每隔这么多次规划冷启动一次；z_scale 缩放 NCA 的随机 z；
+    dp_steps、dp_spacing 是 DP 冷启动的采样步数和 DDIM 时间表（流匹配时是 Euler 步数，时间表不用）。"""
     ck = torch.load(path, map_location="cpu")
+    if kind == "mlp":
+        m = MLPGen(ck["obs_dim"], ck["z_dim"], ck["width"], ck["layers"])
+        m.load_state_dict(ck["state"])
+        return MLPPlan(m.eval(), mode)
     if kind == "nca":
         m = A.ActionNCA(hidden=ck["hidden"], z_dim=ck["z_dim"], emb=ck["emb"], width=ck["width"], obs_dim=ck["obs_dim"],
                         fire_rate=fire_rate if fire_rate is not None else ck.get("fire_rate", 0.5),
@@ -336,10 +434,11 @@ def make_planner(kind, path, mode, cold_steps=32, warm_steps=10, dp_steps=10, dp
         m.load_state_dict(ck["state"])
         return NCAPlan(m.eval(), mode, ck["z_dim"], cold_steps, warm_steps, warm_refresh, z_scale)
     cd, one = ck["cond_dim"], torch.ones(2)
-    p = DB.DiffusionPolicy(-one, one, dims=tuple(ck["dims"]), k=ck["kernel"], t_dim=ck["t_dim"], groups=ck["groups"],
-                           cond_lo=-torch.ones(cd), cond_hi=torch.ones(cd))
+    cls = DB.FlowPolicy if ck.get("method", "ddim") == "flow" else DB.DiffusionPolicy
+    p = cls(-one, one, dims=tuple(ck["dims"]), k=ck["kernel"], t_dim=ck["t_dim"], groups=ck["groups"],
+            cond_lo=-torch.ones(cd), cond_hi=torch.ones(cd))
     p.load_state_dict(ck["state"])
-    return DPPlan(p.eval(), mode, dp_steps, 50, dp_warm_steps)
+    return DPPlan(p.eval(), mode, dp_steps, 50, dp_warm_steps, dp_spacing)
 
 
 def eval_setting(job):
@@ -374,11 +473,16 @@ def run_job(a):
         torch.save(dict(state=model.state_dict(), hidden=a.nca_hidden, z_dim=a.z_dim, emb=a.nca_emb, width=a.nca_width,
                         fire_rate=a.fire_rate, z_emb=bool(a.z_emb), global_ch=bool(a.nca_global),
                         seed_pad=bool(a.seed_pad), noise_start=a.noise_start, obs_dim=O.shape[1]), path)
+    elif a.job == "mlp":
+        model = train_mlp(O, Y, a, dev).cpu().eval()
+        path = os.path.join(out, "mlp.pt")
+        torch.save(dict(state=model.state_dict(), obs_dim=O.shape[1], z_dim=a.z_dim, width=a.mlp_width,
+                        layers=a.mlp_layers), path)
     else:
         model = train_dp(O, Y, a, dev).cpu().eval()
         path = os.path.join(out, "dp.pt")
         torch.save(dict(state=model.state_dict(), dims=a.dp_dims, kernel=a.dp_kernel, t_dim=a.dp_t_dim,
-                        groups=a.dp_groups, cond_dim=O.shape[1] - 2), path)
+                        groups=a.dp_groups, cond_dim=O.shape[1] - 2, method=a.dp_method), path)
     res = dict(train_minutes=(time.time() - t0) / 60, params=sum(p.numel() for p in model.parameters()),
                n_samples=len(O), n_extra=len(O) - n_demo,
                args={k: v for k, v in vars(a).items() if isinstance(v, (int, float, str, list))})
@@ -461,22 +565,8 @@ def aggregate(a):
     print(text)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--all", action="store_true")
-    ap.add_argument("--aggregate_only", action="store_true")
-    ap.add_argument("--job", choices=["nca", "dp"])
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
-    ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--batch", type=int, default=256)
-    ap.add_argument("--obs_noise", type=float, default=0.0, help="位置观测上的高斯噪声（归一化单位）")
-    ap.add_argument("--extra", nargs="+", default=None,
-                    help="额外的（观测, 动作块）样本（.npz，含 O、Y；路径里的 {seed} 换成 --seed，相对路径从本文件所在目录算），"
-                         "和示范合在一起训练（DAgger、DART，见 pusht_tune.py --stage dagger / dart）；这些样本不进 NCA 再生的样本池")
-    ap.add_argument("--scale_iters", type=int, default=0,
-                    help="1 = 有 --extra 时，NCA 和 DP 的训练轮数都乘以“样本总数 / 示范样本数”（取整到千），每个示范样本被看到的次数不变")
+def add_train_args(ap):
+    """NCA、DP、MLP 的训练超参数（pusht_image.py 也用同一套参数和默认值）。"""
     # NCA
     ap.add_argument("--nca_iters", type=int, default=20000)
     ap.add_argument("--nca_lr", type=float, default=1e-3)
@@ -522,6 +612,29 @@ def main():
     ap.add_argument("--dp_groups", type=int, default=8)
     ap.add_argument("--dp_steps", type=int, default=10)
     ap.add_argument("--dp_warm_steps", type=int, default=3)
+    ap.add_argument("--dp_method", choices=["ddim", "flow"], default="ddim", help="扩散 + DDIM，或流匹配 + Euler（同一个 U-Net）")
+    # MLP（--job mlp，同目标对照；训练参数和 NCA 共用）
+    ap.add_argument("--mlp_width", type=int, default=256)
+    ap.add_argument("--mlp_layers", type=int, default=3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--aggregate_only", action="store_true")
+    ap.add_argument("--job", choices=["nca", "dp", "mlp"])
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--obs_noise", type=float, default=0.0, help="位置观测上的高斯噪声（归一化单位）")
+    ap.add_argument("--extra", nargs="+", default=None,
+                    help="额外的（观测, 动作块）样本（.npz，含 O、Y；路径里的 {seed} 换成 --seed，相对路径从本文件所在目录算），"
+                         "和示范合在一起训练（DAgger、DART，见 pusht_tune.py --stage dagger / dart）；这些样本不进 NCA 再生的样本池")
+    ap.add_argument("--scale_iters", type=int, default=0,
+                    help="1 = 有 --extra 时，NCA 和 DP 的训练轮数都乘以“样本总数 / 示范样本数”（取整到千），每个示范样本被看到的次数不变")
+    add_train_args(ap)
     # 评估和调度
     ap.add_argument("--episodes", type=int, default=100)
     ap.add_argument("--log_every", type=int, default=1000)

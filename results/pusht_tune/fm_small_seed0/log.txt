@@ -1,0 +1,36 @@
+/home/ubuntu/venvs/action-nca/bin/python /home/ubuntu/action-nca/pusht.py --job dp --seed 0 --out /home/ubuntu/action-nca/runs/pusht_tune/fm_small_seed0 --device cuda:0 --dp_dims 12 24 48 --dp_kernel 3 --dp_t_dim 32 --dp_groups 4 --dp_method flow
+[dp] it      1  loss 1.3178  0s
+[dp] it   1000  loss 0.1169  11s
+[dp] it   2000  loss 0.0839  21s
+[dp] it   3000  loss 0.0734  31s
+[dp] it   4000  loss 0.0688  40s
+[dp] it   5000  loss 0.0657  50s
+[dp] it   6000  loss 0.0613  60s
+[dp] it   7000  loss 0.0599  69s
+[dp] it   8000  loss 0.0570  79s
+[dp] it   9000  loss 0.0549  89s
+[dp] it  10000  loss 0.0531  99s
+[dp] it  11000  loss 0.0509  109s
+[dp] it  12000  loss 0.0500  119s
+[dp] it  13000  loss 0.0489  129s
+[dp] it  14000  loss 0.0489  138s
+[dp] it  15000  loss 0.0462  146s
+[dp] it  16000  loss 0.0456  155s
+[dp] it  17000  loss 0.0453  165s
+[dp] it  18000  loss 0.0430  175s
+[dp] it  19000  loss 0.0416  185s
+[dp] it  20000  loss 0.0407  195s
+[dp] it  21000  loss 0.0407  205s
+[dp] it  22000  loss 0.0389  214s
+[dp] it  23000  loss 0.0394  224s
+[dp] it  24000  loss 0.0391  234s
+[dp] it  25000  loss 0.0395  244s
+[dp] it  26000  loss 0.0393  254s
+[dp] it  27000  loss 0.0366  264s
+[dp] it  28000  loss 0.0377  273s
+[dp] it  29000  loss 0.0369  283s
+[dp] it  30000  loss 0.0377  293s
+trained in 4.9 min, 125054 params
+fresh  score 0.913  success 0.560  action_rough 4.159  agent_rough 1.992  chunk_jump 7.359  calls_per_plan 10.000  ms_per_plan 58.323  steps 237.640
+fixed  score 0.915  success 0.440  action_rough 3.901  agent_rough 1.752  chunk_jump 6.715  calls_per_plan 10.000  ms_per_plan 58.250  steps 248.250
+warm   score 0.900  success 0.630  action_rough 4.475  agent_rough 1.908  chunk_jump 7.934  calls_per_plan 3.184  ms_per_plan 26.950  steps 228.400
