@@ -1,0 +1,50 @@
+{
+ "geometry_max_err_px": 1.1368683772161603e-13,
+ "same_as_rollout/dp_small": {
+  "same": true,
+  "max_best_diff": 4.440892098500626e-16,
+  "max_agent_diff": 1.5257032032423012e-05,
+  "rollout_self_agent_diff": 1.5257032032423012e-05
+ },
+ "same_as_rollout/se_global": {
+  "same": true,
+  "max_best_diff": 4.440892098500626e-16,
+  "max_agent_diff": 2.281913327806251e-05,
+  "rollout_self_agent_diff": 2.281913327806251e-05
+ },
+ "synthetic/post0.01": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 0.014505249448120594,
+  "min_waypoint_dist_px": 54.62641143798828
+ },
+ "synthetic/post0.03": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 0.0004012745339423418,
+  "min_waypoint_dist_px": 59.59919357299805
+ },
+ "synthetic/post0.1": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 1.8769216012515244e-06,
+  "min_waypoint_dist_px": 59.999080657958984
+ },
+ "synthetic/post0.3": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 2.220446049250313e-16,
+  "min_waypoint_dist_px": 70.47050476074219
+ },
+ "synthetic/normal0.03": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 5.710165714845061e-05,
+  "min_waypoint_dist_px": 59.738922119140625
+ },
+ "synthetic/normal0.1": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 1.3210099680804888e-08,
+  "min_waypoint_dist_px": 60.182918548583984
+ },
+ "synthetic/normal0.3": {
+  "cost_before": 0.376116544008255,
+  "cost_after": 2.220446049250313e-16,
+  "min_waypoint_dist_px": 59.99999237060547
+ }
+}

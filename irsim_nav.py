@@ -27,7 +27,8 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
 方法（--methods）：nca_warm（NCA 再生）、dp_warm（DP 热启动，t = 50、3 步，推动分成 [3, 4, 3]）、
   dp_warm10（DP 热启动 10 步，每步推一次，和 NCA 再生每长一步推一次对齐：排除“推动放在哪几步”这个混杂因素）；
   dp_warm_keep、dp_warm10_keep（第 21.9 节的对照：interleave 推完 x0 预测以后不重算 ε，推动全部带进下一步；
-  post 和不引导时同 dp_warm、dp_warm10）；另有冷启动的 nca_fixed、nca_fresh、dp_fixed、dp_fresh。
+  post 和不引导时同 dp_warm、dp_warm10）；另有冷启动的 nca_fixed、nca_fresh、dp_fixed、dp_fresh；
+  nca_warm_h0（第 23 节：再生前把隐藏通道清零，只带动作通道）。
 引导（--guides）：none、interleave:<η>、post:<η>；梯度步数同 novel_obstacle.py（冷启动 32 次，再生 / 热启动 10 次）。
 
 指标（每个回合算，再对回合平均；平滑度、跟踪和间隙只在成功回合上算，同 novel_obstacle.py）：
@@ -73,6 +74,17 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
   python irsim_nav.py --stage probe --tag s6_wt20_m05 --warm_t 20 --margin 0.05 --scenes random4 \\
       --methods dp_warm_keep dp_warm10_keep --guides interleave:0.05 interleave:0.1 interleave:0.15 --save_episodes
   （完整的一组命令见 runs/irsim/run_s6.sh）
+第 21.16 节（去掉修正的因果检验）：
+  --carry plain（只用于 --stage probe）：执行的仍是引导过的那一支，但下一次规划从不引导的那一支接着生成，这一次引导
+    加上的修正不带进下一次规划；上一段计划本身（和它选的绕行侧）照样接着用。默认 real = 不加探针时的做法。
+  python irsim_nav.py --stage probe --carry plain --tag s8_drop_m05 --margin 0.05 --scenes random4 left --methods nca_warm --guides interleave:0.15 post:0.05 --save_episodes
+  （完整的一组命令见 runs/irsim/run_s8.sh）
+第 23 节（再生时隐藏通道承不承重）：
+  方法 nca_warm_h0：同 nca_warm，但再生前把上一段状态的隐藏通道清零，只带动作通道（z 仍在种子细胞里）。
+  python irsim_nav.py --stage probe --tag s9_h0_m05 --margin 0.05 --scenes random4 --methods nca_warm_h0 \\
+      --guides interleave:0.15 post:0.05 --save_episodes
+  python irsim_nav.py --tag s9_h0_teleport --sim teleport --scenes left random2 big random4 --methods nca_warm_h0
+  （完整的一组命令见 runs/irsim/run_s9.sh）
 输出：runs/irsim/<tag>/results.json（每跑完一次评估就写一次）、summary.md；--stage paths 写 runs/irsim/<tag>/paths/；
   --stage scenes 写 runs/irsim/<场景>_circles.npz。
 同一个 tag 重跑会跳过 results.json 里已有的评估（设置不同时报错）；--fresh 从头跑。
@@ -108,6 +120,7 @@ PARK = (-20.0, -20.0)
 
 METHODS = {   # 名字 → (显示名, 类型, 执行方式, DP 热启动的去噪步数)
     "nca_warm": ("NCA，再生", "nca", "warm", None),
+    "nca_warm_h0": ("NCA，再生，隐藏通道清零", "nca", "warm", None),   # 第 23 节：再生前清零隐藏通道，只带动作通道
     "dp_warm": ("DP，热启动 3 步", "dp", "warm", 3),
     "dp_warm10": ("DP，热启动 10 步", "dp", "warm", 10),
     "dp_warm_keep": ("DP，热启动 3 步，不重算 ε", "dp", "warm", 3),      # 第 21.9 节：interleave 推完 x0 后不重算 ε
@@ -314,13 +327,28 @@ def clearance(p, circles, radius):
 
 # ----------------------------------------------------------------------------- 规划器
 
+class NCAPlannerH0(DB.NCAPlanner):
+    """第 23 节：再生前把上一段状态的隐藏通道清零，只带动作通道（上一段计划的航点）。z 和标记位在种子细胞里，
+    每一步按观测和 z 重新写，不受影响；冷启动和随机数的消耗顺序都和 NCAPlanner 相同。"""
+
+    def plan(self, obs):
+        if self.setting == "warm" and self.s is not None:
+            s = A.shift(self.s)
+            s = torch.cat([s[:, :2], torch.zeros_like(s[:, 2:])], 1)
+            self.s = self.m.grow(s, obs, self.z, self.warm_steps)
+            self.calls += self.warm_steps
+            return A.plan_of(self.s)
+        return super().plan(obs)
+
+
 def make_planner(method, seed, pusher, guide, a):
     _, kind, setting, wsteps = METHODS[method]
     if kind == "nca":
         m = A.ActionNCA()
         m.load_state_dict(torch.load(os.path.join(a["nca_models"], f"{a['nca_tag']}_seed{seed}", "nca_latent.pt"),
                                      map_location="cpu"))
-        return DB.NCAPlanner(NO.GuidedNCA(m.eval(), pusher, guide), "latent", setting)
+        cls = NCAPlannerH0 if method.endswith("_h0") else DB.NCAPlanner
+        return cls(NO.GuidedNCA(m.eval(), pusher, guide), "latent", setting)
     p = NO.GuidedDP(NO.load_dp(os.path.join(a["dp_models"], f"dp_seed{seed}", "dp_policy.pt")), setting, pusher, guide,
                     keep_eps=method.endswith("_keep"))
     wt = a.get("warm_t", 50)                  # 第 21.12 节 ②：热启动加噪到第几步（默认 50）
@@ -336,11 +364,13 @@ class RetainProbe:
         D0 = 两者之差，是这一次引导加上的修正；
       第 k + 1 次规划：两支各自接着生成，都不引导，观测（真实轨迹的）和随机数相同，D1 = 两支计划之差。
     计划前移了 T_A 步，所以 D1 的前 T_P − T_A 个航点和 D0 的后 T_P − T_A 个对齐。
-    留下的比例 = ⟨D1, D0⟩ / ⟨D0, D0⟩（对齐的航点上求和）。状态：NCA 是全部通道（动作 + 隐藏），DP 是上一段计划。"""
+    留下的比例 = ⟨D1, D0⟩ / ⟨D0, D0⟩（对齐的航点上求和）。状态：NCA 是全部通道（动作 + 隐藏），DP 是上一段计划。
+    carry = "plain"（第 21.16 节）：下一次规划从不引导的那一支接着生成。执行的仍是引导过的计划，但修正不带进下一次。"""
 
-    def __init__(self, planner):
+    def __init__(self, planner, carry="real"):
         self.p, self.nca = planner, isinstance(planner, DB.NCAPlanner)
         self.mode = planner.m.mode if self.nca else planner.guide
+        self.carry = carry
 
     def reset(self, E, dev):
         self.p.reset(E, dev)
@@ -379,10 +409,11 @@ class RetainProbe:
         SB = self._state()
         self.D0.append((real - plain)[:, A.T_A:].numpy())
         self.pend = (SA, SB)
-        if self.nca:                              # 恢复真实的一支
-            self.p.s = SA
+        nxt = SB if self.carry == "plain" else SA  # 默认恢复真实的一支；第 21.16 节的 plain 从不引导的那一支接着生成
+        if self.nca:
+            self.p.s = nxt
         else:
-            self.p.prev = SA
+            self.p.prev = nxt
         self.p.calls = calls_after
         torch.set_rng_state(rng_after)
         return real
@@ -610,7 +641,7 @@ def run_irsim(job):
     planner = make_planner(method, seed, pusher, guide, a)
     probe = a.get("probe", False) and guide != "none"
     if probe:
-        planner = RetainProbe(planner)
+        planner = RetainProbe(planner, a.get("carry", "real"))
         pp, pcj, pnj = [], 0.0, 0.0
     torch.manual_seed(seed + 1)
     rng_noise = np.random.default_rng(seed + 300)
@@ -647,6 +678,8 @@ def run_irsim(job):
         out["warm_t"] = a["warm_t"]
     if a.get("probe", False):
         out["probe"] = True
+    if a.get("carry", "real") != "real":         # 第 21.16 节
+        out["carry"] = a["carry"]
     if probe:                                     # 第 21.12 节 ①：汇总写进 results.json，逐对的结果另存
         q = {k: np.concatenate([x[k] for x in pp]) for k in pp[0]}
         s = q["n0"] >= (A.T_P - A.T_A) * (PROBE_CM / 100 / SCALE) ** 2
@@ -798,6 +831,7 @@ def aggregate(args, rows):
          + f" margin {args.margin}，推动方向 {args.proj}。"
          + (f"DP 热启动把上一段计划加噪到 t = {args.warm_t}（默认 50）。" if args.warm_t != 50 else "")
          + ("修正留下的比例见第 21.12 节（RetainProbe）。" if args.stage == "probe" else "")
+         + ("下一次规划从不引导的那一支接着生成（--carry plain，第 21.16 节）。" if args.carry != "real" else "")
          + "单元格是种子间的均值 ± 标准差；拐折、加加速度、跟踪、间隙、到达时间只在成功回合上算。\n"]
     for scene in args.scenes:
         L += [f"## 场景 {scene}\n", "| 方法 | 代价 | 引导 | η | " + " | ".join(c[1] for c in cols) + " |",
@@ -839,6 +873,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=["run", "check", "paths", "scenes", "probe"], default="run")
     ap.add_argument("--warm_t", type=int, default=50, help="DP 热启动把上一段计划加噪到第几步（第 21.12 节 ②；默认 50）")
+    ap.add_argument("--carry", choices=["real", "plain"], default="real",
+                    help="只用于 --stage probe（第 21.16 节）：下一次规划从哪一支接着生成。real = 真实执行的一支（默认），"
+                         "plain = 不引导的一支")
     ap.add_argument("--sim", choices=["irsim", "teleport"], default="irsim")
     ap.add_argument("--tag", default="s1")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
@@ -880,6 +917,8 @@ def main():
         return
     if args.stage == "probe" and args.sim != "irsim":
         raise SystemExit("--stage probe 只支持 --sim irsim")
+    if args.carry != "real" and args.stage != "probe":
+        raise SystemExit("--carry plain 只用于 --stage probe")
     out = os.path.join(args.runs, "results.json")
     if args.aggregate_only:
         rows = json.load(open(out, encoding="utf-8"))
@@ -899,10 +938,12 @@ def main():
         rows = [] if args.fresh or not os.path.exists(out) else json.load(open(out, encoding="utf-8"))
         for r in rows:
             if (r["sim"] != args.sim or (args.sim == "irsim" and any(r.get(k, a[k]) != a[k] for k in SETTING_KEYS))
-                    or r.get("warm_t", 50) != args.warm_t or bool(r.get("probe", False)) != a["probe"]):
+                    or r.get("warm_t", 50) != args.warm_t or bool(r.get("probe", False)) != a["probe"]
+                    or r.get("carry", "real") != args.carry):
                 raise SystemExit(f"{out} 里有设置不同的结果（{r['sim']}，" +
                                  "，".join(f"{k} {r.get(k)}" for k in SETTING_KEYS) +
-                                 f"，warm_t {r.get('warm_t', 50)}，probe {r.get('probe', False)}）：换个 --tag，或加 --fresh")
+                                 f"，warm_t {r.get('warm_t', 50)}，probe {r.get('probe', False)}，"
+                                 f"carry {r.get('carry', 'real')}）：换个 --tag，或加 --fresh")
         done = {job_key(r["method"], r["scene"], r["cost"], r["guide"], r["eta"], r["seed"]) for r in rows}
         todo = [j for j in jobs if job_key(*j[:6]) not in done]
         if len(todo) < len(jobs):
