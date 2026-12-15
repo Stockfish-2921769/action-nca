@@ -1,0 +1,204 @@
+{
+ "cvae": {
+  "beta": 0.01,
+  "bimodal": false,
+  "results": {
+   "1e-05": {
+    "success": 0.002,
+    "collision": 0.544,
+    "timeout": 0.454,
+    "left": 0,
+    "right": 1,
+    "plan_flips": 0.176,
+    "roughness_x100": 2.0845837593078613,
+    "max_kink_x100": 5.9907002449035645,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 0.3046079073101282,
+    "first": {
+     "left": 0.388,
+     "right": 0.4685,
+     "undecided": 0.1435
+    },
+    "rec": 7.45812423457742e-05,
+    "kl": 13.364478965497634
+   },
+   "0.0001": {
+    "success": 0.182,
+    "collision": 0.44,
+    "timeout": 0.378,
+    "left": 13,
+    "right": 78,
+    "plan_flips": 0.214,
+    "roughness_x100": 0.7584042549133301,
+    "max_kink_x100": 2.589038372039795,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 0.26375500278340447,
+    "first": {
+     "left": 0.407,
+     "right": 0.5195,
+     "undecided": 0.0735
+    },
+    "rec": 0.0002189469154243754,
+    "kl": 4.42878222094183
+   },
+   "0.001": {
+    "success": 0.5,
+    "collision": 0.5,
+    "timeout": 0.0,
+    "left": 141,
+    "right": 109,
+    "plan_flips": 0.012,
+    "roughness_x100": 0.8591014742851257,
+    "max_kink_x100": 2.403892993927002,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 0.2660626688828835,
+    "first": {
+     "left": 0.5085,
+     "right": 0.4595,
+     "undecided": 0.032
+    },
+    "rec": 0.000725693771253989,
+    "kl": 1.1071469791343111
+   },
+   "0.01": {
+    "success": 0.95,
+    "collision": 0.05,
+    "timeout": 0.0,
+    "left": 222,
+    "right": 253,
+    "plan_flips": 0.026,
+    "roughness_x100": 0.6832028031349182,
+    "max_kink_x100": 2.1926887035369873,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 0.2648748385791595,
+    "first": {
+     "left": 0.4935,
+     "right": 0.428,
+     "undecided": 0.0785
+    },
+    "rec": 0.0024985583904898762,
+    "kl": 0.29551814423011297
+   },
+   "0.1": {
+    "success": 0.906,
+    "collision": 0.094,
+    "timeout": 0.0,
+    "left": 222,
+    "right": 231,
+    "plan_flips": 0.11,
+    "roughness_x100": 0.6666764616966248,
+    "max_kink_x100": 2.293147087097168,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 0.26552243014940846,
+    "first": {
+     "left": 0.154,
+     "right": 0.094,
+     "undecided": 0.752
+    },
+    "rec": 0.010068210174123841,
+    "kl": 0.07615151081572667
+   }
+  }
+ },
+ "act": {
+  "beta": 0.01,
+  "bimodal": false,
+  "results": {
+   "1e-05": {
+    "success": 0.008,
+    "collision": 0.632,
+    "timeout": 0.36,
+    "left": 0,
+    "right": 4,
+    "plan_flips": 0.14,
+    "roughness_x100": 2.287116527557373,
+    "max_kink_x100": 5.6197099685668945,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 5.512534640729427,
+    "first": {
+     "left": 0.4165,
+     "right": 0.5335,
+     "undecided": 0.05
+    },
+    "rec": 0.00031322280544157405,
+    "kl": 6.480313909213512
+   },
+   "0.0001": {
+    "success": 0.46,
+    "collision": 0.53,
+    "timeout": 0.01,
+    "left": 107,
+    "right": 123,
+    "plan_flips": 0.118,
+    "roughness_x100": 0.9500753283500671,
+    "max_kink_x100": 2.7044806480407715,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 4.873830747480194,
+    "first": {
+     "left": 0.4225,
+     "right": 0.5475,
+     "undecided": 0.03
+    },
+    "rec": 0.00036454885835690847,
+    "kl": 2.417461839134302
+   },
+   "0.001": {
+    "success": 0.924,
+    "collision": 0.076,
+    "timeout": 0.0,
+    "left": 253,
+    "right": 209,
+    "plan_flips": 0.034,
+    "roughness_x100": 0.7967957258224487,
+    "max_kink_x100": 2.7206971645355225,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 5.141438128283391,
+    "first": {
+     "left": 0.466,
+     "right": 0.491,
+     "undecided": 0.043
+    },
+    "rec": 0.0007037912295570012,
+    "kl": 0.7845777407325225
+   },
+   "0.01": {
+    "success": 0.994,
+    "collision": 0.006,
+    "timeout": 0.0,
+    "left": 262,
+    "right": 235,
+    "plan_flips": 0.024,
+    "roughness_x100": 0.8324692249298096,
+    "max_kink_x100": 2.6382105350494385,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 4.896242422266648,
+    "first": {
+     "left": 0.45,
+     "right": 0.4835,
+     "undecided": 0.0665
+    },
+    "rec": 0.0023476617853864174,
+    "kl": 0.2570838337181894
+   },
+   "0.1": {
+    "success": 0.992,
+    "collision": 0.008,
+    "timeout": 0.0,
+    "left": 290,
+    "right": 206,
+    "plan_flips": 0.124,
+    "roughness_x100": 1.2619092464447021,
+    "max_kink_x100": 4.52630615234375,
+    "calls_per_plan": 1.0,
+    "ms_per_plan": 4.890492257590477,
+    "first": {
+     "left": 0.2755,
+     "right": 0.2005,
+     "undecided": 0.524
+    },
+    "rec": 0.010778491168175369,
+    "kl": 0.0744164991208155
+   }
+  }
+ }
+}

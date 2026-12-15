@@ -1,0 +1,14 @@
+[act β=1e-05 种子 0] it     1  loss 0.13024  rec 0.13023  kl 0.829  0s
+[act β=1e-05 种子 0] it   500  loss 0.00082  rec 0.00072  kl 10.227  6s
+[act β=1e-05 种子 0] it  1000  loss 0.00054  rec 0.00044  kl 9.924  11s
+[act β=1e-05 种子 0] it  1500  loss 0.00049  rec 0.00040  kl 9.075  17s
+[act β=1e-05 种子 0] it  2000  loss 0.00045  rec 0.00037  kl 8.338  21s
+[act β=1e-05 种子 0] it  2500  loss 0.00044  rec 0.00036  kl 7.767  26s
+[act β=1e-05 种子 0] it  3000  loss 0.00042  rec 0.00034  kl 7.354  32s
+[act β=1e-05 种子 0] it  3500  loss 0.00041  rec 0.00034  kl 7.059  38s
+[act β=1e-05 种子 0] it  4000  loss 0.00040  rec 0.00033  kl 6.809  44s
+[act β=1e-05 种子 0] it  4500  loss 0.00039  rec 0.00033  kl 6.635  47s
+[act β=1e-05 种子 0] it  5000  loss 0.00039  rec 0.00032  kl 6.539  50s
+[act β=1e-05 种子 0] it  5500  loss 0.00038  rec 0.00032  kl 6.495  53s
+[act β=1e-05 种子 0] it  6000  loss 0.00038  rec 0.00031  kl 6.480  55s
+写了 runs/gens/select/act_b1e-05_seed0（1.0 分钟）

@@ -1,0 +1,13 @@
+[dp] it     1  loss 1.4988  0s
+[dp] it   500  loss 0.1139  8s
+[dp] it  1000  loss 0.0638  17s
+[dp] it  1500  loss 0.0529  23s
+[dp] it  2000  loss 0.0453  30s
+[dp] it  2500  loss 0.0420  36s
+[dp] it  3000  loss 0.0387  42s
+[dp] it  3500  loss 0.0387  49s
+[dp] it  4000  loss 0.0353  57s
+[dp] it  4500  loss 0.0351  64s
+[dp] it  5000  loss 0.0330  71s
+[dp] it  5500  loss 0.0317  78s
+[dp] it  6000  loss 0.0324  85s

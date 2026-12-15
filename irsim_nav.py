@@ -85,6 +85,13 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
       --guides interleave:0.15 post:0.05 --save_episodes
   python irsim_nav.py --tag s9_h0_teleport --sim teleport --scenes left random2 big random4 --methods nca_warm_h0
   （完整的一组命令见 runs/irsim/run_s9.sh）
+第 24 节（补三种生成器，模型用 gen_baselines.py 训练，放在 --gen_models）：
+  方法 fm_warm10_keep（流匹配，热启动加噪到 --warm_t、去噪 10 步；interleave 推完一步预测的终点后推动全部带进下一步）、
+  cvae、act（z 每个回合抽一次，带进每次规划）。CVAE、ACT 一次解码出整段，没有 interleave，另有引导 latent:<η>
+  （在 z 上推，推过的 z 带进下一次规划）；不合适的组合（CVAE、ACT 的 interleave，其余方法的 latent）自动跳过。
+  python irsim_nav.py --tag s10_gen_m05_random4 --margin 0.05 --scenes random4 --methods fm_warm10_keep cvae act \\
+      --guides none interleave:0.15 post:0.05 latent:1 --save_episodes
+  （完整的一组命令见 runs/irsim/run_s10.sh）
 输出：runs/irsim/<tag>/results.json（每跑完一次评估就写一次）、summary.md；--stage paths 写 runs/irsim/<tag>/paths/；
   --stage scenes 写 runs/irsim/<场景>_circles.npz。
 同一个 tag 重跑会跳过 results.json 里已有的评估（设置不同时报错）；--fresh 从头跑。
@@ -101,6 +108,7 @@ import torch
 
 import action_nca as A
 import diffusion_baseline as DB
+import gen_baselines as GB
 import novel_obstacle as NO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,7 +137,20 @@ METHODS = {   # 名字 → (显示名, 类型, 执行方式, DP 热启动的去�
     "nca_fresh": ("NCA，每次新 z", "nca", "cold_fresh", None),
     "dp_fixed": ("DP，固定噪声", "dp", "fixed", None),
     "dp_fresh": ("DP，每次新噪声", "dp", "fresh", None),
+    # 第 24 节（gen_baselines.py）：流匹配（interleave 推完 x̂1 后推动全部带进下一步，同 _keep），CVAE、ACT（z 带进下一次）
+    "fm_warm10_keep": ("流匹配，热启动 10 步", "fm", "warm", 10),
+    "cvae": ("CVAE，z 带进下一次", "cvae", "warm", None),
+    "act": ("ACT，z 带进下一次", "act", "warm", None),
 }
+LATENT_KINDS = ("cvae", "act")              # 一次解码出整段，没有 interleave；另有 latent（在 z 上推）
+
+
+def valid_job(method, guide):
+    """latent 只给 CVAE、ACT；interleave 只给有生成过程的（NCA、DP、流匹配）。"""
+    kind = METHODS[method][1]
+    if guide == "latent":
+        return kind in LATENT_KINDS
+    return not (guide == "interleave" and kind in LATENT_KINDS)
 
 
 def to_world(p):
@@ -349,6 +370,11 @@ def make_planner(method, seed, pusher, guide, a):
                                      map_location="cpu"))
         cls = NCAPlannerH0 if method.endswith("_h0") else DB.NCAPlanner
         return cls(NO.GuidedNCA(m.eval(), pusher, guide), "latent", setting)
+    if kind == "fm":                          # 第 24 节：热启动加噪到 --warm_t（默认 50），去噪 wsteps 步
+        return GB.GuidedFlow(NO.load_dp(GB.gen_path("fm", seed, a["gen_models"])), setting, pusher, guide,
+                             a.get("warm_t", 50), wsteps)
+    if kind in LATENT_KINDS:
+        return GB.LatentPlanner(GB.load_gen(GB.gen_path(kind, seed, a["gen_models"])), pusher, guide)
     p = NO.GuidedDP(NO.load_dp(os.path.join(a["dp_models"], f"dp_seed{seed}", "dp_policy.pt")), setting, pusher, guide,
                     keep_eps=method.endswith("_keep"))
     wt = a.get("warm_t", 50)                  # 第 21.12 节 ②：热启动加噪到第几步（默认 50）
@@ -896,6 +922,7 @@ def main():
     ap.add_argument("--nca_models", default=os.path.join(HERE, "runs", "precision"))
     ap.add_argument("--nca_tag", default="w1")
     ap.add_argument("--dp_models", default=os.path.join(HERE, "runs", "novel"))
+    ap.add_argument("--gen_models", default=GB.OUT, help="第 24 节的流匹配、CVAE、ACT（gen_baselines.py）")
     ap.add_argument("--jobs", type=int, default=15)
     ap.add_argument("--aggregate_only", action="store_true")
     ap.add_argument("--fresh", action="store_true", help="不续跑：忽略已有的 results.json")
@@ -933,6 +960,8 @@ def main():
                         guide, eta = parse_guide(g)
                         if guide == "none" and cost != args.costs[0]:
                             continue          # 不引导时代价用不上，只跑一次
+                        if not valid_job(m, guide):
+                            continue          # 第 24 节：CVAE、ACT 没有 interleave，latent 只给它们
                         jobs += [(m, scene, cost, guide, eta, s, a) for s in args.seeds]
         # 续跑：results.json 里已有的评估跳过；设置不同的旧结果不混进来
         rows = [] if args.fresh or not os.path.exists(out) else json.load(open(out, encoding="utf-8"))

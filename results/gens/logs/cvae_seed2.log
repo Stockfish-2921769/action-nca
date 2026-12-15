@@ -1,0 +1,14 @@
+[cvae β=0.01 种子 2] it     1  loss 0.14429  rec 0.14401  kl 0.027  0s
+[cvae β=0.01 种子 2] it   500  loss 0.01249  rec 0.00523  kl 0.727  2s
+[cvae β=0.01 种子 2] it  1000  loss 0.00810  rec 0.00364  kl 0.446  5s
+[cvae β=0.01 种子 2] it  1500  loss 0.00706  rec 0.00330  kl 0.376  7s
+[cvae β=0.01 种子 2] it  2000  loss 0.00657  rec 0.00307  kl 0.350  8s
+[cvae β=0.01 种子 2] it  2500  loss 0.00622  rec 0.00288  kl 0.334  10s
+[cvae β=0.01 种子 2] it  3000  loss 0.00602  rec 0.00282  kl 0.320  13s
+[cvae β=0.01 种子 2] it  3500  loss 0.00579  rec 0.00271  kl 0.309  15s
+[cvae β=0.01 种子 2] it  4000  loss 0.00573  rec 0.00260  kl 0.313  18s
+[cvae β=0.01 种子 2] it  4500  loss 0.00567  rec 0.00263  kl 0.304  20s
+[cvae β=0.01 种子 2] it  5000  loss 0.00556  rec 0.00251  kl 0.305  23s
+[cvae β=0.01 种子 2] it  5500  loss 0.00565  rec 0.00253  kl 0.312  25s
+[cvae β=0.01 种子 2] it  6000  loss 0.00567  rec 0.00267  kl 0.300  28s
+写了 runs/gens/cvae_seed2（0.5 分钟）
