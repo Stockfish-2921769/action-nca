@@ -134,7 +134,9 @@ class ActionNCA(nn.Module):
             s[:, :2, :] = s[:, :2, :] + self.noise_start * eps
         return s
 
-    def step(self, s, seed, emb):
+    def step(self, s, seed, emb, mask=None):
+        """mask（可选）：给定的随机更新掩码 (B, 1, T_P)，代替现抽（第 27 节：在 z 上推时，同一次规划里每次前向
+        用同一组掩码）。不给时和原来完全相同（随机数的消耗也相同）。"""
         B = s.shape[0]
         left = seed if self.seed_pad else s[:, :, :1]
         x = torch.cat([left, left, s, s[:, :, -1:], s[:, :, -1:]], dim=2)   # 左边界是种子，右边界复制
@@ -144,14 +146,17 @@ class ActionNCA(nn.Module):
             feats.append(s.mean(2, keepdim=True).expand(B, self.C, T_P))
         h = torch.cat(feats, dim=1)
         ds = self.update(h)
-        if self.fire_rate < 1.0:                                              # 随机异步更新
+        if mask is not None:
+            ds = ds * mask
+        elif self.fire_rate < 1.0:                                            # 随机异步更新
             ds = ds * (torch.rand(B, 1, T_P, device=s.device) < self.fire_rate).float()
         return s + ds
 
-    def grow(self, s, obs, z, steps, frames=None):
+    def grow(self, s, obs, z, steps, frames=None, masks=None):
+        """masks（可选）：(steps, B, 1, T_P)，第 k 步用 masks[k]（见 step）。"""
         seed, emb = self.seed(obs, z), self.obs_net(torch.cat([obs, z], 1) if self.z_emb else obs)
-        for _ in range(steps):
-            s = self.step(s, seed, emb)
+        for k in range(steps):
+            s = self.step(s, seed, emb, None if masks is None else masks[k])
             if frames is not None:
                 frames.append(plan_of(s).detach().cpu().numpy())
         return s

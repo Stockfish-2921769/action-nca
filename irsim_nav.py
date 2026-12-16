@@ -104,6 +104,17 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
       --save_episodes
   不能开探针（--stage probe）：换入按自己规划的次数判断回合动过没有。
   （完整的一组命令见 runs/irsim/run_s12.sh）
+第 27 节（种子细胞里的 z，类 NCAPlannerZ）：
+  方法 nca_warm_zfresh（每次再生换一个新 z）、nca_warm_zsame / nca_warm_zopp（每次再生把 z 换成“在起点冷启动时选的
+  绕行侧”和自己上一段计划相同 / 相反的 z），nca_warm_zlog（同 nca_warm，只多记录）；隐藏通道都不动。
+  结果里另记 zs_* 的比例（含义同第 26 节的 hs_*，“供体的侧”换成换入的 z 在起点选的侧）。
+  引导 latent:<η> 也给 nca_warm（再生）和 nca_fixed（每次冷启动、z 带进下一次）：在 z 上推，推过的 z 带进下一次规划，
+  同 CVAE、ACT；结果里另记 zl_* （推动有没有让计划换侧、z 的模长）。
+  python irsim_nav.py --tag s13_z_teleport --sim teleport --scenes left random2 big random4 \\
+      --methods nca_warm_zlog nca_warm_zfresh nca_warm_zsame nca_warm_zopp --margin 0.03
+  python irsim_nav.py --tag s13_lat_m05_random4 --margin 0.05 --scenes random4 --methods nca_warm nca_fixed \\
+      --guides latent:1 latent:3 --save_episodes
+  不能开探针（--stage probe）。（完整的一组命令见 runs/irsim/run_s13.sh）
 输出：runs/irsim/<tag>/results.json（每跑完一次评估就写一次）、summary.md；--stage paths 写 runs/irsim/<tag>/paths/；
   --stage scenes 写 runs/irsim/<场景>_circles.npz。
 同一个 tag 重跑会跳过 results.json 里已有的评估（设置不同时报错）；--fresh 从头跑。
@@ -157,15 +168,21 @@ METHODS = {   # 名字 → (显示名, 类型, 执行方式, DP 热启动的去�
     "fm_warm10_keep": ("流匹配，热启动 10 步", "fm", "warm", 10),
     "cvae": ("CVAE，z 带进下一次", "cvae", "warm", None),
     "act": ("ACT，z 带进下一次", "act", "warm", None),
+    # 第 27 节：种子细胞里的 z（NCAPlannerZ），隐藏通道都不动
+    "nca_warm_zlog": ("NCA，再生，记 z", "nca", "warm", None),                         # 同 nca_warm，只多记录
+    "nca_warm_zfresh": ("NCA，再生，每次换新 z", "nca", "warm", None),
+    "nca_warm_zsame": ("NCA，再生，换入同侧的 z", "nca", "warm", None),
+    "nca_warm_zopp": ("NCA，再生，换入反侧的 z", "nca", "warm", None),
 }
 LATENT_KINDS = ("cvae", "act")              # 一次解码出整段，没有 interleave；另有 latent（在 z 上推）
+NCA_LATENT = ("nca_warm", "nca_fixed")      # 第 27 节：这两种 NCA 也可以在 z 上推（latent）
 
 
 def valid_job(method, guide):
-    """latent 只给 CVAE、ACT；interleave 只给有生成过程的（NCA、DP、流匹配）。"""
+    """latent 给 CVAE、ACT 和 NCA_LATENT（第 27 节）；interleave 只给有生成过程的（NCA、DP、流匹配）。"""
     kind = METHODS[method][1]
     if guide == "latent":
-        return kind in LATENT_KINDS
+        return kind in LATENT_KINDS or method in NCA_LATENT
     return not (guide == "interleave" and kind in LATENT_KINDS)
 
 
@@ -406,6 +423,7 @@ class NCAPlannerSwap(DB.NCAPlanner):
     def __init__(self, *args, swap_mode="keep", seed=0, **kw):
         super().__init__(*args, **kw)
         self.swap_mode, self.seed, self.log, self.n_reset = swap_mode, seed, [], 0
+        self.stat_prefix, self.stat_mode = "hs", swap_mode     # swap_stats 的键前缀（第 27 节的 NCAPlannerZ 用 zs）
 
     def reset(self, E, dev):
         super().reset(E, dev)
@@ -457,19 +475,139 @@ class NCAPlannerSwap(DB.NCAPlanner):
         L = {k: np.concatenate([d[k] for d in self.log]) for k in self.log[0]}
         dec = L["moved"] & (L["side0"] != 0)
         ch = L["side1"] == -L["side0"]
-        out = {"hs_mode": self.swap_mode}
+        p = self.stat_prefix
+        out = {f"{p}_mode": self.stat_mode}
         for name, m in (("w", dec & (L["y"] < SIDE_WIN_Y)), ("a", dec)):
             sw, ns = m & L["swap"], m & ~L["swap"]
 
             def frac(x, sel):
                 return float(x[sel].mean()) if sel.any() else float("nan")
-            out.update({f"hs_{name}_n": int(m.sum()), f"hs_{name}_swap": frac(L["swap"], m),
-                        f"hs_{name}_change": frac(ch, m), f"hs_{name}_change_sw": frac(ch, sw),
-                        f"hs_{name}_change_nosw": frac(ch, ns),
-                        f"hs_{name}_follow": frac(L["side1"] == L["dside"], sw),
-                        f"hs_{name}_undec": frac(L["side1"] == 0, m),
-                        f"hs_{name}_rel": float(np.median(L["rel"][sw])) if sw.any() else float("nan"),
-                        f"hs_{name}_dx": float(np.median(L["dx"][sw])) if sw.any() else float("nan")})
+            out.update({f"{p}_{name}_n": int(m.sum()), f"{p}_{name}_swap": frac(L["swap"], m),
+                        f"{p}_{name}_change": frac(ch, m), f"{p}_{name}_change_sw": frac(ch, sw),
+                        f"{p}_{name}_change_nosw": frac(ch, ns),
+                        f"{p}_{name}_follow": frac(L["side1"] == L["dside"], sw),
+                        f"{p}_{name}_undec": frac(L["side1"] == 0, m),
+                        f"{p}_{name}_rel": float(np.median(L["rel"][sw])) if sw.any() else float("nan"),
+                        f"{p}_{name}_dx": float(np.median(L["dx"][sw])) if sw.any() else float("nan")})
+        return out
+
+
+# 第 27 节：种子细胞里的 z。方法名 → 再生前怎么处理 z（隐藏通道都不动）
+Z_MODES = {"nca_warm_zlog": "keep", "nca_warm_zfresh": "fresh", "nca_warm_zsame": "same", "nca_warm_zopp": "opp"}
+Z_POOL = 1024        # 候选 z 的个数（N(0, I) 的独立样本，每个规划器抽一次）
+
+
+class NCAPlannerZ(NCAPlannerSwap):
+    """第 27 节：种子细胞里的 z。两件事，可以单独用（不同时用）：
+      z_mode（再生前怎么处理 z；隐藏通道和动作通道都不动，只换种子细胞里的 z）：
+        keep：不动（= nca_warm，只多记录）；
+        fresh：每次再生换一个新 z（从候选池里随机挑；候选池是 N(0, I) 的独立样本，所以等于重新抽）；
+        same / opp：换成候选池里“在起点冷启动时选的绕行侧”和自己上一段计划的绕行侧相同 / 相反的 z。
+        候选池：Z_POOL 个 z，用单独的随机数生成器抽，在起点（无噪声）冷启动 32 步（掩码也来自这个生成器），
+        按第一段计划的绕行侧标记（同 plan_side）；没定侧的不参与 same / opp。
+        换的条件同第 26 节：上一次规划后动过（还在跑），same / opp 另要求自己上一段计划已定侧。
+        torch 的随机数消耗和 nca_warm 相同（候选池用单独的生成器，挑哪个用单独的 numpy 随机数），
+        所以 keep 和 nca_warm 逐位相同；换了 z 的回合从换的那一刻起才不同。
+        记录同第 26 节（swap_stats，键前缀 zs）：“供体的侧”是换入的 z 在起点选的侧，rel = ‖z_新 − z‖ / ‖z‖。
+      latent_eta > 0（引导 latent:<η>，在 z 上推，对应 CVAE、ACT 的 latent，gen_baselines.LatentPlanner）：
+        每次规划先在 z 上推 total 次（这个回合的第一次规划 32 次，之后 10 次，同 CVAE、ACT），每次 = 从这次规划的
+        起始状态（冷启动：原地不动的计划；再生：前移后的上一段状态）按当前 z 长出计划，对代价求 z 的梯度（穿过全部
+        生长步）、z ← z − η∇z C；最后按推过的 z 再长一次，作为执行的计划；推过的 z 带进下一次规划。
+        同一次规划里所有前向用同一组随机更新掩码（这次规划开头抽一次），推动优化的就是最后执行的那一个。
+        setting 可以是 warm（再生，= nca_warm + latent）或 cold_fixed（每次冷启动、z 带进下一次，= nca_fixed + latent）。
+        另记（键前缀 zl）：推动让计划换了侧的比例（第一次规划、之后窗口里和全程；推之前已定侧的才算）、
+        第一次规划推之前没定侧的比例、z 的模长（推之前 N(0, I) 的 4 维 z 中位数约 1.8）。"""
+
+    def __init__(self, *args, z_mode="keep", latent_eta=0.0, pusher=None, **kw):
+        super().__init__(*args, swap_mode="keep", **kw)
+        self.z_mode, self.latent_eta, self.pusher = z_mode, latent_eta, pusher
+        self.stat_prefix, self.stat_mode, self.pool = "zs", z_mode, None
+
+    def reset(self, E, dev):
+        super().reset(E, dev)
+        self.rng = np.random.default_rng([2700, self.seed, self.n_reset - 1])
+        self.zlog = []
+        if self.z_mode != "keep" and self.pool is None:
+            net = self.m.m
+            g = torch.Generator().manual_seed(2700 + self.seed)
+            zp = torch.randn(Z_POOL, self.z_dim, generator=g)
+            o = torch.from_numpy(np.repeat(A.START[None], Z_POOL, 0))
+            masks = (torch.rand(self.cold_steps, Z_POOL, 1, A.T_P, generator=g) < net.fire_rate).float()
+            with torch.no_grad():
+                side = plan_side(net.grow(net.blank(o), o, zp, self.cold_steps, masks=masks))
+            self.pool, self.pool_side = zp, side
+            self.pool_idx = {v: np.flatnonzero(side == v) for v in (-1.0, 1.0)}
+
+    def plan(self, obs):
+        pos = obs[:, :2].detach().cpu().numpy().astype(np.float64)
+        E, first = len(pos), self.s is None
+        moved = np.ones(E, bool) if first else np.linalg.norm(pos - self.prev_pos, axis=1) > 1e-6
+        self.prev_pos = pos.copy()
+        warm = self.setting == "warm" and not first
+        if warm:
+            side0 = plan_side(self.s)
+            pick, rel = np.full(E, -1, np.int64), np.full(E, np.nan)
+            if self.z_mode != "keep":
+                for i in np.flatnonzero(moved & ((side0 != 0) | (self.z_mode == "fresh"))):
+                    c = (np.arange(Z_POOL) if self.z_mode == "fresh" else
+                         self.pool_idx[side0[i] if self.z_mode == "same" else -side0[i]])
+                    pick[i] = c[self.rng.integers(len(c))]
+                sw = np.flatnonzero(pick >= 0)
+                if len(sw):
+                    t = torch.from_numpy(sw)
+                    new = self.pool[torch.from_numpy(pick[sw])]
+                    rel[sw] = ((new - self.z[t]).norm(dim=1) / self.z[t].norm(dim=1).clamp_min(1e-9)).numpy()
+                    self.z[t] = new
+            start, steps = A.shift(self.s), self.warm_steps
+        else:
+            start, steps = self.m.blank(obs), self.cold_steps
+        if self.latent_eta > 0:
+            self.s = self._grow_latent(start, obs, steps, NO.COLD_PUSH if first else NO.WARM_PUSH, first, moved)
+        else:
+            self.s = self.m.grow(start, obs, self.z, steps)
+            self.calls += steps
+        if warm:
+            dside = (np.where(pick >= 0, self.pool_side[np.maximum(pick, 0)], 0.0) if self.z_mode != "keep"
+                     else np.zeros(E))
+            self.log.append(dict(y=pos[:, 1].copy(), moved=moved, side0=side0, side1=plan_side(self.s), dside=dside,
+                                 swap=pick >= 0, rel=rel, dx=np.full(E, np.nan)))
+        return A.plan_of(self.s)
+
+    def _grow_latent(self, start, obs, steps, total, first, moved):
+        net = self.m.m
+        masks = (torch.rand(steps, start.shape[0], 1, A.T_P) < net.fire_rate).float()
+        z, side_plain = self.z.clone(), None
+        for k in range(total):
+            with torch.enable_grad():
+                zz = z.detach().requires_grad_(True)
+                sg = net.grow(start.detach(), obs, zz, steps, masks=masks)
+                g, = torch.autograd.grad(self.pusher.cost(A.plan_of(sg), obs), zz)
+            if k == 0:
+                side_plain = plan_side(sg)          # 推之前的计划（第一次前向用的还是推之前的 z）
+            z = z - self.latent_eta * g
+        self.z = z.detach()
+        with torch.no_grad():
+            s = net.grow(start, obs, self.z, steps, masks=masks)
+        self.calls += (total + 1) * steps
+        self.zlog.append(dict(first=np.full(len(moved), first), y=obs[:, 1].detach().cpu().numpy().astype(np.float64),
+                              moved=moved, side_plain=side_plain, side_push=plan_side(s),
+                              znorm=self.z.norm(dim=1).numpy()))
+        return s
+
+    def swap_stats(self):
+        out = super().swap_stats() if self.log else {}
+        if self.zlog:
+            L = {k: np.concatenate([d[k] for d in self.zlog]) for k in self.zlog[0]}
+            F, later = L["first"], ~L["first"] & L["moved"]
+
+            def switch(sel):
+                m = sel & (L["side_plain"] != 0)
+                return float((L["side_push"][m] == -L["side_plain"][m]).mean()) if m.any() else float("nan")
+            out.update(zl_first_switch=switch(F), zl_first_undec=float((L["side_plain"][F] == 0).mean()),
+                       zl_first_undec_after=float((L["side_push"][F] == 0).mean()),
+                       zl_w_switch=switch(later & (L["y"] < SIDE_WIN_Y)), zl_a_switch=switch(later),
+                       zl_znorm_med=float(np.median(L["znorm"][later])) if later.any() else float("nan"),
+                       zl_znorm_p90=float(np.percentile(L["znorm"][later], 90)) if later.any() else float("nan"))
         return out
 
 
@@ -479,6 +617,10 @@ def make_planner(method, seed, pusher, guide, a):
         m = A.ActionNCA()
         m.load_state_dict(torch.load(os.path.join(a["nca_models"], f"{a['nca_tag']}_seed{seed}", "nca_latent.pt"),
                                      map_location="cpu"))
+        if method in Z_MODES or guide == "latent":           # 第 27 节：z 的处理和在 z 上推都在 NCAPlannerZ 里
+            net = NO.GuidedNCA(m.eval(), pusher, "none" if guide == "latent" else guide)
+            return NCAPlannerZ(net, "latent", setting, z_mode=Z_MODES.get(method, "keep"), seed=seed,
+                               latent_eta=pusher.eta if guide == "latent" else 0.0, pusher=pusher)
         net = NO.GuidedNCA(m.eval(), pusher, guide)
         if method in SWAP_MODES:                  # 第 26 节
             return NCAPlannerSwap(net, "latent", setting, swap_mode=SWAP_MODES[method], seed=seed)
@@ -1064,6 +1206,10 @@ def main():
         raise SystemExit("--stage probe 只支持 --sim irsim")
     if args.stage == "probe" and any(m in SWAP_MODES for m in args.methods):
         raise SystemExit("第 26 节的换入方法要按自己规划的次数判断“动过没有”，不能包在探针里（--stage probe）")
+    if args.stage == "probe" and (any(m in Z_MODES for m in args.methods)
+                                  or any(parse_guide(g)[0] == "latent" for g in args.guides)
+                                  and any(m in NCA_LATENT for m in args.methods)):
+        raise SystemExit("第 27 节的 z 方法和 NCA 的 latent 带着 z 走，探针只存 NCA 的细胞状态，不能包在探针里（--stage probe）")
     if args.carry != "real" and args.stage != "probe":
         raise SystemExit("--carry plain 只用于 --stage probe")
     out = os.path.join(args.runs, "results.json")
