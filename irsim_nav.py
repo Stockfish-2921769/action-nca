@@ -28,7 +28,8 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
   dp_warm10（DP 热启动 10 步，每步推一次，和 NCA 再生每长一步推一次对齐：排除“推动放在哪几步”这个混杂因素）；
   dp_warm_keep、dp_warm10_keep（第 21.9 节的对照：interleave 推完 x0 预测以后不重算 ε，推动全部带进下一步；
   post 和不引导时同 dp_warm、dp_warm10）；另有冷启动的 nca_fixed、nca_fresh、dp_fixed、dp_fresh；
-  nca_warm_h0（第 23 节：再生前把隐藏通道清零，只带动作通道）。
+  nca_warm_h0（第 23 节：再生前把隐藏通道清零，只带动作通道）；nca_warm_swap_same、nca_warm_swap_opp
+  （第 26 节：换入同侧 / 反侧回合的隐藏通道），以及只多记录的 nca_warm_log、nca_warm_h0_log。
 引导（--guides）：none、interleave:<η>、post:<η>；梯度步数同 novel_obstacle.py（冷启动 32 次，再生 / 热启动 10 次）。
 
 指标（每个回合算，再对回合平均；平滑度、跟踪和间隙只在成功回合上算，同 novel_obstacle.py）：
@@ -92,6 +93,17 @@ IR-SIM 闭环实验（NOTES.md 第 21 节）：把新障碍实验（novel_obstac
   python irsim_nav.py --tag s10_gen_m05_random4 --margin 0.05 --scenes random4 --methods fm_warm10_keep cvae act \\
       --guides none interleave:0.15 post:0.05 latent:1 --save_episodes
   （完整的一组命令见 runs/irsim/run_s10.sh）
+第 26 节（换入隐藏通道：分开“隐藏通道里的信息”和“状态陌生”）：
+  方法 nca_warm_swap_same / nca_warm_swap_opp：再生前把隐藏通道换成同一批里另一个回合、同一次规划时的隐藏通道，
+  供体还在跑、进度相近（|Δy| < 0.1）、上一段计划的绕行侧和自己相同 / 相反；nca_warm_log、nca_warm_h0_log 同
+  nca_warm、nca_warm_h0，只多记录。四种都在 results.json 里另记 hs_* 的比例（再生后换到另一侧、跟着供体的侧）。
+  python irsim_nav.py --tag s12_swap_teleport --sim teleport --scenes left random2 big random4 \\
+      --methods nca_warm_log nca_warm_h0_log nca_warm_swap_same nca_warm_swap_opp
+  python irsim_nav.py --tag s12_swap_m05 --margin 0.05 --scenes random4 --methods nca_warm_swap_same nca_warm_swap_opp \\
+      --guides interleave:0.05 interleave:0.1 interleave:0.15 interleave:0.2 interleave:0.3 post:0.03 post:0.05 post:0.1 \\
+      --save_episodes
+  不能开探针（--stage probe）：换入按自己规划的次数判断回合动过没有。
+  （完整的一组命令见 runs/irsim/run_s12.sh）
 输出：runs/irsim/<tag>/results.json（每跑完一次评估就写一次）、summary.md；--stage paths 写 runs/irsim/<tag>/paths/；
   --stage scenes 写 runs/irsim/<场景>_circles.npz。
 同一个 tag 重跑会跳过 results.json 里已有的评估（设置不同时报错）；--fresh 从头跑。
@@ -129,6 +141,10 @@ PARK = (-20.0, -20.0)
 METHODS = {   # 名字 → (显示名, 类型, 执行方式, DP 热启动的去噪步数)
     "nca_warm": ("NCA，再生", "nca", "warm", None),
     "nca_warm_h0": ("NCA，再生，隐藏通道清零", "nca", "warm", None),   # 第 23 节：再生前清零隐藏通道，只带动作通道
+    "nca_warm_log": ("NCA，再生，记绕行侧", "nca", "warm", None),        # 第 26 节：同 nca_warm，只多记录
+    "nca_warm_h0_log": ("NCA，再生，隐藏通道清零，记绕行侧", "nca", "warm", None),   # 同 nca_warm_h0，只多记录
+    "nca_warm_swap_same": ("NCA，再生，换入同侧回合的隐藏通道", "nca", "warm", None),
+    "nca_warm_swap_opp": ("NCA，再生，换入反侧回合的隐藏通道", "nca", "warm", None),
     "dp_warm": ("DP，热启动 3 步", "dp", "warm", 3),
     "dp_warm10": ("DP，热启动 10 步", "dp", "warm", 10),
     "dp_warm_keep": ("DP，热启动 3 步，不重算 ε", "dp", "warm", 3),      # 第 21.9 节：interleave 推完 x0 后不重算 ε
@@ -362,14 +378,112 @@ class NCAPlannerH0(DB.NCAPlanner):
         return super().plan(obs)
 
 
+# 第 26 节：换入隐藏通道。方法名 → 再生前怎么处理上一段状态的隐藏通道
+SWAP_MODES = {"nca_warm_log": "keep", "nca_warm_h0_log": "zero", "nca_warm_swap_same": "same",
+              "nca_warm_swap_opp": "opp"}
+SIDE_TOL = 0.03      # 计划最后一个航点离矩形中线（x = 0）不到这么多，算没定侧（同计划翻转的阈值）
+SWAP_DY = 0.1        # 供体和自己的进度（y）最多差这么多（策略坐标，0.5 m）
+SIDE_WIN_Y = -0.4    # 汇总的“窗口”：机器人还在 y < −0.4 时的再生，同计划翻转的统计段
+
+
+def plan_side(s):
+    """计划从中央矩形哪一侧过：最后一个航点在矩形中线（x = 0）左边 −1、右边 +1，|x| ≤ SIDE_TOL 时 0（没定）。
+    s：NCA 状态 (E, C, T_P)，第 0 个通道是航点的 x。"""
+    x = s[:, 0, -1].detach().cpu().numpy()
+    return np.where(np.abs(x) > SIDE_TOL, np.sign(x), 0.0)
+
+
+class NCAPlannerSwap(DB.NCAPlanner):
+    """第 26 节：再生前按 swap_mode 处理上一段状态（前移之后）的隐藏通道，并记下每次再生前后计划的绕行侧。
+      keep：不动（= nca_warm，只多记录）；zero：清零（= nca_warm_h0，只多记录）；
+      same / opp：换成同一批里另一个回合、同一次规划时前移之后的隐藏通道。供体要在上一次规划后动过（还在跑）、
+        进度相近（|Δy| < SWAP_DY）、上一段计划的绕行侧和自己相同（same）或相反（opp），在符合的回合里随机挑一个；
+        自己没定侧、自己没动过（已经结束）或找不到供体时不换。
+    两组换进来的都是 NCA 自己长出来的状态，只差绕行侧，用来分开“隐藏通道里的信息”和“状态陌生”（清零的混杂）。
+    z 和标记位在种子细胞里，不受影响；生长、推动和 torch 随机数的消耗都和 nca_warm 相同，供体用单独的 numpy 随机数挑。
+    另记换入的幅度：rel = ‖供体的隐藏通道 − 自己的‖ / ‖自己的‖（清零相当于 1），dx = 两者上一段计划最后一个航点的横向距离。"""
+
+    def __init__(self, *args, swap_mode="keep", seed=0, **kw):
+        super().__init__(*args, **kw)
+        self.swap_mode, self.seed, self.log, self.n_reset = swap_mode, seed, [], 0
+
+    def reset(self, E, dev):
+        super().reset(E, dev)
+        self.prev_pos = None
+        self.rng = np.random.default_rng([2600, self.seed, self.n_reset])    # 每批回合（IR-SIM 每 100 个）重新播种，可复现
+        self.n_reset += 1
+
+    def plan(self, obs):
+        pos = obs[:, :2].detach().cpu().numpy().astype(np.float64)
+        if not (self.setting == "warm" and self.s is not None):
+            self.prev_pos = pos.copy()
+            return super().plan(obs)
+        moved = np.linalg.norm(pos - self.prev_pos, axis=1) > 1e-6
+        self.prev_pos = pos.copy()
+        side0 = plan_side(self.s)
+        x_end = self.s[:, 0, -1].detach().cpu().numpy().astype(np.float64)
+        s = A.shift(self.s)
+        donor = np.full(len(pos), -1, np.int64)
+        rel, dx = np.full(len(pos), np.nan), np.full(len(pos), np.nan)
+        if self.swap_mode == "zero":
+            s = torch.cat([s[:, :2], torch.zeros_like(s[:, 2:])], 1)
+        elif self.swap_mode in ("same", "opp"):
+            want = side0 if self.swap_mode == "same" else -side0
+            for i in np.flatnonzero(moved & (side0 != 0)):
+                c = np.flatnonzero(moved & (side0 == want[i]) & (np.abs(pos[:, 1] - pos[i, 1]) < SWAP_DY))
+                c = c[c != i]
+                if len(c):
+                    donor[i] = c[self.rng.integers(len(c))]
+            sw = np.flatnonzero(donor >= 0)
+            if len(sw):
+                hid = s[:, 2:].clone()                              # 先拷一份：供体用的是换之前的隐藏通道
+                own, new = hid[torch.from_numpy(sw)], hid[torch.from_numpy(donor[sw])]
+                rel[sw] = ((new - own).flatten(1).norm(dim=1) / own.flatten(1).norm(dim=1).clamp_min(1e-9)).numpy()
+                dx[sw] = np.abs(x_end[sw] - x_end[donor[sw]])
+                s[torch.from_numpy(sw), 2:] = new
+        self.s = self.m.grow(s, obs, self.z, self.warm_steps)
+        self.calls += self.warm_steps
+        self.log.append(dict(y=pos[:, 1].copy(), moved=moved, side0=side0, side1=plan_side(self.s),
+                             dside=np.where(donor >= 0, side0[np.maximum(donor, 0)], 0.0), swap=donor >= 0,
+                             rel=rel, dx=dx))
+        return A.plan_of(self.s)
+
+    def swap_stats(self):
+        """汇总每次再生前后的绕行侧（只算动过、上一段已定侧的再生）。w = 窗口（y < −0.4，同计划翻转），a = 全程。
+        change：新计划换到了另一侧的比例；swap：找到供体的比例；follow：换了的里面，新计划的侧和供体的侧相同的比例；
+        undec：新计划没定侧的比例；rel、dx：换了的里面换入幅度的中位数（见类的说明）。"""
+        if not self.log:
+            return {}
+        L = {k: np.concatenate([d[k] for d in self.log]) for k in self.log[0]}
+        dec = L["moved"] & (L["side0"] != 0)
+        ch = L["side1"] == -L["side0"]
+        out = {"hs_mode": self.swap_mode}
+        for name, m in (("w", dec & (L["y"] < SIDE_WIN_Y)), ("a", dec)):
+            sw, ns = m & L["swap"], m & ~L["swap"]
+
+            def frac(x, sel):
+                return float(x[sel].mean()) if sel.any() else float("nan")
+            out.update({f"hs_{name}_n": int(m.sum()), f"hs_{name}_swap": frac(L["swap"], m),
+                        f"hs_{name}_change": frac(ch, m), f"hs_{name}_change_sw": frac(ch, sw),
+                        f"hs_{name}_change_nosw": frac(ch, ns),
+                        f"hs_{name}_follow": frac(L["side1"] == L["dside"], sw),
+                        f"hs_{name}_undec": frac(L["side1"] == 0, m),
+                        f"hs_{name}_rel": float(np.median(L["rel"][sw])) if sw.any() else float("nan"),
+                        f"hs_{name}_dx": float(np.median(L["dx"][sw])) if sw.any() else float("nan")})
+        return out
+
+
 def make_planner(method, seed, pusher, guide, a):
     _, kind, setting, wsteps = METHODS[method]
     if kind == "nca":
         m = A.ActionNCA()
         m.load_state_dict(torch.load(os.path.join(a["nca_models"], f"{a['nca_tag']}_seed{seed}", "nca_latent.pt"),
                                      map_location="cpu"))
+        net = NO.GuidedNCA(m.eval(), pusher, guide)
+        if method in SWAP_MODES:                  # 第 26 节
+            return NCAPlannerSwap(net, "latent", setting, swap_mode=SWAP_MODES[method], seed=seed)
         cls = NCAPlannerH0 if method.endswith("_h0") else DB.NCAPlanner
-        return cls(NO.GuidedNCA(m.eval(), pusher, guide), "latent", setting)
+        return cls(net, "latent", setting)
     if kind == "fm":                          # 第 24 节：热启动加噪到 --warm_t（默认 50），去噪 wsteps 步
         return GB.GuidedFlow(NO.load_dp(GB.gen_path("fm", seed, a["gen_models"])), setting, pusher, guide,
                              a.get("warm_t", 50), wsteps)
@@ -493,6 +607,8 @@ def run_teleport(job):
                ms_per_plan=r["ms_per_plan"], seconds=time.time() - t0)
     if a.get("warm_t", 50) != 50:
         out["warm_t"] = a["warm_t"]
+    if isinstance(planner, NCAPlannerSwap):      # 第 26 节
+        out.update(planner.swap_stats())
     return out
 
 
@@ -722,6 +838,8 @@ def run_irsim(job):
         np.savez_compressed(os.path.join(pdir, f"{scene}__{method}__{guide}_{eta:g}__{cost}__seed{seed}.npz"),
                             ep=q["ep"].astype(np.int16), k=q["k"].astype(np.int8), n0=q["n0"].astype(np.float32),
                             c=q["c"].astype(np.float32), n1=q["n1"].astype(np.float32), cj=pcj, nj=pnj)
+    if isinstance(planner, NCAPlannerSwap):      # 第 26 节（开着探针时 planner 是 RetainProbe，不记）
+        out.update(planner.swap_stats())
     if a["save_episodes"]:
         out["episodes"] = rows
     return out
@@ -944,6 +1062,8 @@ def main():
         return
     if args.stage == "probe" and args.sim != "irsim":
         raise SystemExit("--stage probe 只支持 --sim irsim")
+    if args.stage == "probe" and any(m in SWAP_MODES for m in args.methods):
+        raise SystemExit("第 26 节的换入方法要按自己规划的次数判断“动过没有”，不能包在探针里（--stage probe）")
     if args.carry != "real" and args.stage != "probe":
         raise SystemExit("--carry plain 只用于 --stage probe")
     out = os.path.join(args.runs, "results.json")
