@@ -19,6 +19,7 @@
 - `diffusion_baseline.py`：同一任务上的 Diffusion Policy 基线（条件 1D U-Net + DDIM，或 `--method flow` 流匹配 + Euler），三种执行方式（每次新噪声、固定噪声、SDEdit 式热启动），并用同一套 `rollout()` 评估 `nca_out/` 里的 NCA 模型做对比。输出在 `dp_out/`（已加入 .gitignore）。
 - `results/`：上一次默认参数运行的 `metrics.json`、`results.png`、`sweep.txt`、`train_log.txt`，作为基线结果保留。
 - `results/nca_rerun_local/`：本机（torch 2.12）按默认参数重训的 NCA 结果；`results/dp_baseline/`：DP 各配置的对比表、指标、图和日志。
+- `checkpoints/`：服务器 `runs/` 里全部模型的备份（2026-12-16，173 个目录、202 个模型文件，连同目录里的指标和日志，约 525 MB）。路径和 `runs/` 一一对应，用时拷回 `runs/`；说明和 md5 在 `checkpoints/README.md`、`checkpoints/MD5SUMS`。原来只在服务器上的运行脚本也拷进了对应的 `results/` 子目录（`results/irsim/*.sh`、`results/pusht_keepout/run_*.sh`、`results/pusht_tune/smoke_dart.sh`）。
 - `precision_loss.py`：精度损失实验（`action_nca.py --prec_weight`），成对比较不同权重，汇总复制到 `results/precision_loss/`。
 - `guidance.py`：推理时可微避障引导（interleave 边长边推、post 长完再推），加载 `runs/precision/` 里的模型评估，汇总复制到 `results/guidance/`。
 - `novel_obstacle.py`：测试时新障碍（训练时没见过的圆），NCA 和小 DP 在同样的引导下比较（`--proj normal` 只推路径法向分量，结果在 `results/normal_push/`）；场景定义在 `make_scene()`，第 21.8 节为 IR-SIM 加了四个圆的 random4，默认流程不用它；`GuidedDP` 的 `keep_eps`（第 21.9 节的对照：interleave 推完 x0 预测后不重算 ε，推动全部带进下一步）默认关闭；DP 模型在 `runs/novel/dp_seed<s>/`，汇总复制到 `results/novel_obstacle/`。
