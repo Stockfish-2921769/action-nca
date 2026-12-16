@@ -1,0 +1,19 @@
+[dp] it     1  loss 1.1610  1s
+[dp] it   500  loss 0.0572  13s
+[dp] it  1000  loss 0.0312  26s
+[dp] it  1500  loss 0.0253  36s
+[dp] it  2000  loss 0.0224  51s
+[dp] it  2500  loss 0.0200  61s
+[dp] it  3000  loss 0.0198  74s
+[dp] it  3500  loss 0.0190  84s
+[dp] it  4000  loss 0.0176  92s
+[dp] it  4500  loss 0.0174  109s
+[dp] it  5000  loss 0.0166  120s
+[dp] it  5500  loss 0.0164  131s
+[dp] it  6000  loss 0.0162  149s
+in  每次新噪声  success 0.402 collision 0.598 timeout 0.000 flips 1.62 kink 8.98
+in  固定噪声   success 0.548 collision 0.450 timeout 0.002 flips 0.55 kink 6.28
+in  热启动    success 0.494 collision 0.506 timeout 0.000 flips 0.92 kink 8.10
+ood 每次新噪声  success 0.108 collision 0.892 timeout 0.000 flips 1.38 kink 8.28
+ood 固定噪声   success 0.340 collision 0.658 timeout 0.002 flips 0.39 kink 6.66
+ood 热启动    success 0.180 collision 0.820 timeout 0.000 flips 0.74 kink 8.18

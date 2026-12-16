@@ -1,0 +1,19 @@
+[latent] it     1  cold 2.2975  warm 0.0000  prec 2.1914  1s
+[latent] it   250  cold 0.1163  warm 0.1753  prec 0.2572  192s
+[latent] it   500  cold 0.2098  warm 0.0471  prec 0.2141  341s
+[latent] it   750  cold 0.0535  warm 0.1819  prec 0.0765  475s
+[latent] it  1000  cold 0.0298  warm 0.0926  prec 0.0709  612s
+[latent] it  1250  cold 0.0325  warm 0.2191  prec 0.0821  740s
+[latent] it  1500  cold 0.0265  warm 0.0661  prec 0.1073  861s
+[latent] it  1750  cold 0.0288  warm 0.0340  prec 0.3498  1012s
+[latent] it  2000  cold 0.0321  warm 0.1000  prec 0.0399  1137s
+[latent] it  2250  cold 0.0157  warm 0.1705  prec 0.0166  1265s
+[latent] it  2500  cold 0.0230  warm 0.0265  prec 0.0297  1415s
+[latent] it  2750  cold 0.0166  warm 0.0455  prec 0.0190  1566s
+[latent] it  3000  cold 0.0249  warm 0.0650  prec 0.1079  1692s
+in  每次新 z  success 0.986 collision 0.014 timeout 0.000 flips 1.45 kink 5.52
+in  z 固定   success 0.992 collision 0.008 timeout 0.000 flips 0.41 kink 5.37
+in  再生     success 0.980 collision 0.020 timeout 0.000 flips 0.42 kink 6.36
+ood 每次新 z  success 0.902 collision 0.098 timeout 0.000 flips 1.08 kink 6.20
+ood z 固定   success 0.936 collision 0.062 timeout 0.002 flips 0.12 kink 6.20
+ood 再生     success 0.916 collision 0.084 timeout 0.000 flips 0.07 kink 7.25

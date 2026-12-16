@@ -1,0 +1,25 @@
+/home/ubuntu/venvs/action-nca/bin/python /home/ubuntu/action-nca/pusht.py --job mlp --seed 0 --out /home/ubuntu/action-nca/runs/pusht_tune/mlp_imle_seed0 --device cuda:1 --smooth_weight 1.0 --nca_ema 0.999
+[mlp] it      1  cold 2.0193  prec 1.9034  0s
+[mlp] it   1000  cold 0.3012  prec 0.4921  6s
+[mlp] it   2000  cold 0.2018  prec 0.3112  13s
+[mlp] it   3000  cold 0.1237  prec 0.1941  20s
+[mlp] it   4000  cold 0.1197  prec 0.1745  27s
+[mlp] it   5000  cold 0.1484  prec 0.1889  34s
+[mlp] it   6000  cold 0.0868  prec 0.1186  41s
+[mlp] it   7000  cold 0.0833  prec 0.1110  48s
+[mlp] it   8000  cold 0.0722  prec 0.0915  55s
+[mlp] it   9000  cold 0.0753  prec 0.0984  62s
+[mlp] it  10000  cold 0.0595  prec 0.0788  69s
+[mlp] it  11000  cold 0.0627  prec 0.0798  76s
+[mlp] it  12000  cold 0.0577  prec 0.0749  83s
+[mlp] it  13000  cold 0.0503  prec 0.0631  90s
+[mlp] it  14000  cold 0.0495  prec 0.0636  97s
+[mlp] it  15000  cold 0.0403  prec 0.0558  104s
+[mlp] it  16000  cold 0.0522  prec 0.0604  111s
+[mlp] it  17000  cold 0.0491  prec 0.0611  118s
+[mlp] it  18000  cold 0.0385  prec 0.0471  125s
+[mlp] it  19000  cold 0.0430  prec 0.0532  132s
+[mlp] it  20000  cold 0.0469  prec 0.0574  139s
+trained in 2.3 min, 144160 params
+fresh  score 0.697  success 0.200  action_rough 4.043  agent_rough 2.158  chunk_jump 12.930  calls_per_plan 1.000  ms_per_plan 0.458  steps 278.090
+fixed  score 0.697  success 0.120  action_rough 4.041  agent_rough 2.141  chunk_jump 12.984  calls_per_plan 1.000  ms_per_plan 0.459  steps 285.770

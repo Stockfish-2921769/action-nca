@@ -1,0 +1,40 @@
+[det] it     1  cold 2.8895  warm 0.0000  0s
+[det] it   100  cold 0.6378  warm 0.6485  18s
+[det] it   200  cold 0.3781  warm 0.4605  37s
+[det] it   300  cold 0.3828  warm 0.3615  55s
+[det] it   400  cold 0.3521  warm 0.5521  74s
+[det] it   500  cold 0.5488  warm 0.1920  92s
+[det] it   600  cold 0.3477  warm 0.8345  111s
+[det] it   700  cold 0.1848  warm 0.3307  130s
+[det] it   800  cold 0.5078  warm 0.2946  150s
+[det] it   900  cold 0.7012  warm 0.3895  170s
+[det] it  1000  cold 0.4907  warm 0.3018  189s
+[det] it  1100  cold 0.4097  warm 0.2576  209s
+[det] it  1200  cold 0.3982  warm 0.3724  228s
+[det] it  1300  cold 0.3244  warm 0.2152  248s
+[det] it  1400  cold 0.2895  warm 0.2667  268s
+[det] it  1500  cold 0.5052  warm 0.2010  288s
+[latent] it     1  cold 2.8895  warm 0.0000  prec 2.3370  1s
+[latent] it   100  cold 0.3397  warm 1.1510  prec 0.1989  86s
+[latent] it   200  cold 0.1043  warm 0.2863  prec 0.1109  176s
+[latent] it   300  cold 0.1105  warm 0.1188  prec 0.1969  265s
+[latent] it   400  cold 0.0632  warm 0.0673  prec 0.0220  350s
+[latent] it   500  cold 0.1027  warm 0.3364  prec 0.0262  433s
+[latent] it   600  cold 0.0327  warm 0.0642  prec 0.0212  521s
+[latent] it   700  cold 0.0488  warm 0.0708  prec 0.0067  608s
+[latent] it   800  cold 0.0418  warm 0.0342  prec 0.0092  696s
+[latent] it   900  cold 0.0333  warm 0.0633  prec 0.0165  785s
+[latent] it  1000  cold 0.0176  warm 0.0362  prec 0.0051  872s
+[latent] it  1100  cold 0.0307  warm 0.0538  prec 0.0060  949s
+[latent] it  1200  cold 0.0218  warm 0.0868  prec 0.0134  1010s
+[latent] it  1300  cold 0.0174  warm 0.2983  prec 0.0025  1071s
+[latent] it  1400  cold 0.3122  warm 0.0242  prec 0.0036  1133s
+[latent] it  1500  cold 0.0120  warm 0.1618  prec 0.0027  1197s
+
+deterministic, cold start                success=0.892  collision=0.108  timeout=0  left=210  right=236  plan_flips=0.346  roughness_x100=1.65  nca_steps_per_plan=32
+latent z, cold start, new z each plan    success=0.99  collision=0.01  timeout=0  left=301  right=194  plan_flips=1.1  roughness_x100=1.58  nca_steps_per_plan=32
+latent z, cold start, same z             success=0.998  collision=0.002  timeout=0  left=260  right=239  plan_flips=0.164  roughness_x100=1.57  nca_steps_per_plan=32
+latent z, warm start (regrow)            success=0.962  collision=0.038  timeout=0  left=222  right=259  plan_flips=0.016  roughness_x100=2.28  nca_steps_per_plan=11.7
+
+first plan at start: latent left 48%, right 48%, undecided 4%; deterministic offset +0.042
+saved to C:\Users\1\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\scratch-workspaces\c054302a-0b64-458c-9ec9-1f7b41953ebf\c267c8cf-5a7e-44e5-9751-a08a9ae26c0a\scratch-2026-11-23-5baf19\action-nca\runs\precision\w3_seed1/
